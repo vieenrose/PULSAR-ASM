@@ -5,8 +5,10 @@ Streaming converter: tensors are read from the mmap'ed safetensors, quantized in
 1024-row chunks (uint8 codes only) and written straight to the output file.
 Peak extra RAM is a few tens of MB regardless of tensor size.
 
-Formats: q4_0 (default; GGUF type 2, 18 B/32 weights, fp16 scale, nibble code+8)
-         pq2   (GGUF type 142, 34 B/128 weights, values {-1,0,1,2}*scale; ablation)
+Formats: q4_0      (default; GGUF type 2, 18 B/32 weights, fp16 scale, nibble code+8)
+         q4_q8head (Q4_0 layers + Q8_0 token_embd/output head; hybrid)
+         q8_0      (GGUF type 8, 34 B/32 weights, fp16 scale, int8 codes)
+         pq2       (GGUF type 142, 34 B/128 weights, values {-1,0,1,2}*scale; ablation)
 Models:  qwen35  = Qwen/Qwen3.5-0.8B text tower (Gated-DeltaNet + full attn)
          hunyuan = tencent/Hunyuan-0.5B-Instruct (dense GQA via full_attention_interval=1)
 Optional LoRA merge (--lora/--lora-config) applied per chunk: W += (B@A)*(alpha/r).
@@ -79,21 +81,44 @@ class LoraMerge:
         return self.scale * (B[r0:r1] @ A)
 
 
+def _roundf(v):
+    """C roundf: round half away from zero (GGML quantize_row_q*_ref uses roundf)."""
+    return np.sign(v) * np.floor(np.abs(v) + 0.5)
+
+
 def quantize_chunk_q4(W):
-    """W [n,K] f32 (K % 32 == 0) -> uint8 [n, K/32, 18]. GGML Q4_0 layout."""
+    """W [n,K] f32 (K % 32 == 0) -> uint8 [n, K/32, 18]. GGML Q4_0 layout.
+    Exact GGML formula: d = amax/8 (f32), id = 1/d, d stored fp16, q = roundf(x*id)+8."""
     n, K = W.shape
     B = W.reshape(n, K // 32, 32)
     amax = np.abs(B).max(axis=2)
-    d = (amax / 8.0).astype(np.float16)
-    df = d.astype(np.float32)
-    q = np.clip(np.rint(B / np.where(df == 0, 1.0, df)[..., None]) + 8, 0, 15).astype(np.uint8)
+    d = (amax / 8.0).astype(np.float32)
+    idf = np.where(d == 0, 0.0, 1.0 / np.where(d == 0, 1.0, d)).astype(np.float32)
+    q = np.clip(_roundf(B * idf[..., None]).astype(np.int32) + 8, 0, 15).astype(np.uint8)
     packed = q[:, :, 0::2] | (q[:, :, 1::2] << 4)
     out = np.empty((n, K // 32, 18), dtype=np.uint8)
-    dv = d.view(np.uint16)
+    dv = d.astype(np.float16).view(np.uint16)
     out[:, :, 0] = (dv & 0xff).astype(np.uint8)
     out[:, :, 1] = ((dv >> 8) & 0xff).astype(np.uint8)
     out[:, :, 2:] = packed
     return out.reshape(n * (K // 32) * 18)
+
+
+def quantize_chunk_q8(W):
+    """W [n,K] f32 (K % 32 == 0) -> uint8 [n, K/32, 34]. GGML Q8_0 layout.
+    Exact GGML formula: d = amax/127 (f32), id = 1/d, d stored fp16, q = roundf(x*id) int8."""
+    n, K = W.shape
+    B = W.reshape(n, K // 32, 32)
+    amax = np.abs(B).max(axis=2)
+    d = (amax / 127.0).astype(np.float32)
+    idf = np.where(d == 0, 0.0, 1.0 / np.where(d == 0, 1.0, d)).astype(np.float32)
+    q = np.clip(_roundf(B * idf[..., None]), -127, 127).astype(np.int8).view(np.uint8)
+    out = np.empty((n, K // 32, 34), dtype=np.uint8)
+    dv = d.astype(np.float16).view(np.uint16)
+    out[:, :, 0] = (dv & 0xff).astype(np.uint8)
+    out[:, :, 1] = ((dv >> 8) & 0xff).astype(np.uint8)
+    out[:, :, 2:] = q
+    return out.reshape(n * (K // 32) * 34)
 
 
 def quantize_chunk_pq2(W):
@@ -122,22 +147,40 @@ class Plan:
     """Ordered tensor plan: (gguf_name, gguf_type, ne_dims, src_name_or_None, kind, aux)."""
 
     def __init__(self, fmt):
-        self.fmt = fmt
+        self.fmt = {'q4': 'q4_0'}.get(fmt, fmt)
         self.items = []  # kind: 'mat' (quantized 2D), 'f32' (small), 'f32_conv', 'ssm_a', 'norm_plus1'
 
-    def mat_bytes(self, rows, K):
-        if self.fmt == 'q4':
+    def mat_kind(self, gname):
+        if self.fmt == 'pq2':
+            return 'pq2'
+        if self.fmt == 'q8_0':
+            return 'q8'
+        if self.fmt == 'q4_q8head' and gname == 'token_embd.weight':
+            return 'q8'
+        return 'q4'
+
+    def mat_bytes(self, rows, K, gname=''):
+        k = self.mat_kind(gname)
+        if k == 'q4':
             return rows * (K // 32) * 18
+        if k == 'q8':
+            return rows * (K // 32) * 34
         return rows * (K // 128) * 34
 
-    def mat_type(self):
-        return 2 if self.fmt == 'q4' else 142
+    def mat_type(self, gname=''):
+        k = self.mat_kind(gname)
+        return 2 if k == 'q4' else 8 if k == 'q8' else 142
 
-    def quantize(self, W):
-        return quantize_chunk_q4(W) if self.fmt == 'q4' else quantize_chunk_pq2(W)
+    def quantize(self, W, gname=''):
+        k = self.mat_kind(gname)
+        if k == 'q4':
+            return quantize_chunk_q4(W)
+        if k == 'q8':
+            return quantize_chunk_q8(W)
+        return quantize_chunk_pq2(W)
 
     def add_mat(self, gname, src_name, shape, kind='mat'):
-        self.items.append((kind, gname, self.mat_type(), [shape[1], shape[0]], self.mat_bytes(shape[0], shape[1]), src_name, None))
+        self.items.append((kind, gname, self.mat_type(gname), [shape[1], shape[0]], self.mat_bytes(shape[0], shape[1], gname), src_name, None))
 
     def add_f32(self, gname, src_name, shape, kind='f32'):
         n = int(np.prod(shape)) if shape else 1
@@ -192,7 +235,7 @@ def write_gguf(out_path, kv, plan, src, lora):
                     for h in range(16):
                         O[:, h * 256:h * 256 + 128] = 2.0 * W[:, h * 128:(h + 1) * 128]
                 for r0 in range(0, O.shape[0], 1024):
-                    f.write(plan.quantize(np.ascontiguousarray(O[r0:r0 + 1024])).tobytes())
+                    f.write(plan.quantize(np.ascontiguousarray(O[r0:r0 + 1024]), name).tobytes())
                 del W, O
             elif kind == 'pad_norm':
                 a = np.ones(256, dtype=np.float32)
@@ -207,7 +250,7 @@ def write_gguf(out_path, kv, plan, src, lora):
                         dW = lora.delta_rows(sname, r0, r1)
                         if dW is not None:
                             W = W + dW
-                    f.write(plan.quantize(np.ascontiguousarray(W)).tobytes())
+                    f.write(plan.quantize(np.ascontiguousarray(W), name).tobytes())
                     del W
             elif kind == 'ssm_a':
                 a = (-np.exp(src.get(sname))).astype(np.float32)
@@ -328,7 +371,7 @@ def main():
     ap.add_argument('model', choices=['qwen35', 'hunyuan'])
     ap.add_argument('--src', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--format', choices=['q4', 'pq2'], default='q4')
+    ap.add_argument('--fmt', '--format', dest='fmt', choices=['q4_0', 'q4_q8head', 'q8_0', 'q4', 'pq2'], default='q4_0')
     ap.add_argument('--lora')
     ap.add_argument('--lora-config')
     ap.add_argument('--rope-base', type=float, default=None)
@@ -336,7 +379,7 @@ def main():
     a = ap.parse_args()
     src = Src(a.src)
     lora = LoraMerge(a.lora, a.lora_config) if a.lora else None
-    plan = Plan(a.format)
+    plan = Plan(a.fmt)
     if a.model == 'qwen35':
         kv = build_qwen35(src, plan)
     elif a.padded:

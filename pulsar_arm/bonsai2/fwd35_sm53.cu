@@ -2413,11 +2413,14 @@ __global__ void k_argmax2(const float *pv, const int *pi, int n, int *out) {
 #define PQ2_BYTES 34   /* d(fp16) qs[32] per 128 weights, 2-bit code q, weight q - 1 */
 #define T_Q4 2
 #define Q4_BYTES 18   /* d(fp16) qs[16] per 32 weights, code-8 */
+#define T_Q8 8
+#define Q8_BYTES 34   /* d(fp16) qs[32] per 32 weights, int8 */
 static int wpq2 = -1, wbytes = PTQ_BYTES; /* weight format of the GGUF (all ternary tensors alike) */
-static int wmode = -1; /* 0=PTQ1_0 1=PQ2_0 2=Q4_0 (uniform per file) */
+static int wmode = -1; /* 0=PTQ1_0 1=PQ2_0 2=Q4_0/Q8_0 mixed per tensor */
 static int nohad_s = 0; /* pulsar.nohad: plain activations, no FWHT/signs (HF weights) */
 static uint8_t *d_q4buf; static size_t q4_bytes_total; static int q4_kmax;
-typedef struct { const TI *t; int K, N; size_t co, so, q4o; } DT;   /* device tensor: uint4 / half offsets; q4o: Q4_0 byte offset */
+static int any_low = 0, any_q8 = 0; /* file uses Q4_0 and/or Q8_0 low-bit weights */
+typedef struct { const TI *t; int K, N; size_t co, so, q4o; int wt; } DT;   /* device tensor; wt: 0=PTQ1 1=PQ2 2=Q4_0 3=Q8_0; q4o: low-bit padded byte offset */
 typedef struct {
     int full, fi;
     float *attn_norm, *post_norm, *ssm_a, *ssm_alpha, *ssm_beta, *conv1d, *dt_bias, *ssm_norm, *q_norm, *k_norm;
@@ -2442,8 +2445,15 @@ static size_t n_codes, n_scales;
 
 static const TI *ptq(const char *n) {
     const TI *t = tget(n, 1);
-    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4) { fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0\n", n, t->type); exit(1); }
-    const int m = t->type == T_PQ2 ? 1 : t->type == T_Q4 ? 2 : 0;
+    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4 && t->type != T_Q8) {
+        fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0/Q8_0\n", n, t->type); exit(1);
+    }
+    if (t->type == T_Q4 || t->type == T_Q8) { /* per-tensor Q4_0/Q8_0 (may be mixed) */
+        if (wmode >= 0 && wmode != 2) { fprintf(stderr, "%s: mixed ternary and low-bit weights\n", n); exit(1); }
+        wmode = 2;
+        return t;
+    }
+    const int m = t->type == T_PQ2 ? 1 : 0;
     if (wmode < 0) { wmode = m; wpq2 = m == 1; wbytes = wpq2 ? PQ2_BYTES : PTQ_BYTES; }
     else if (wmode != m) { fprintf(stderr, "%s: mixed weight types\n", n); exit(1); }
     return t;
@@ -2462,11 +2472,18 @@ static int sign_ix(int w) {
 /* merged device tensor: the listed PTQ1 tensors' rows back to back (same K) */
 static DT dt_alloc(const TI **ts, int nt) {
     DT d; d.t = NULL; d.K = (int)ts[0]->ne[0]; d.N = 0; d.co = n_codes; d.so = n_scales; d.q4o = 0;
-    if (wmode == 2) { /* Q4_0: raw rows, byte accounting only; no repack at load */
-        for (int i = 0; i < nt; i++) d.N += (int)ts[i]->ne[1];
+    d.wt = ts[0]->type == T_Q8 ? 3 : ts[0]->type == T_Q4 ? 2 : ts[0]->type == T_PQ2 ? 1 : 0;
+    if (d.wt >= 2) { /* Q4_0/Q8_0: raw rows, per-tensor qtype, padded byte accounting */
+        for (int i = 0; i < nt; i++) {
+            const int wti = ts[i]->type == T_Q8 ? 3 : 2;
+            if (wti != d.wt) { fprintf(stderr, "merge: mixed qtype in one tensor\n"); exit(1); }
+            d.N += (int)ts[i]->ne[1];
+        }
         d.q4o = (q4_bytes_total + 15) & ~(size_t)15;
-        q4_bytes_total = d.q4o + (size_t)d.N * (d.K / 32) * 20; /* padded Q4 block: 2B scale + 16B codes + 2B pad */
+        const int rb = d.K / 32 * (d.wt == 3 ? 36 : 20); /* padded block: codes + fp16 scale + pad */
+        q4_bytes_total = d.q4o + (size_t)d.N * rb;
         if (d.K > q4_kmax) q4_kmax = d.K;
+        any_low = 1; if (d.wt == 3) any_q8 = 1;
         return d;
     }
     for (int i = 0; i < nt; i++) {
@@ -2539,8 +2556,10 @@ static void repack_rows(const uint8_t *src, int K, int nrows, uint32_t *codes, u
     }
 }
 static void dt_fill(const DT *d, const TI **ts, int nt) {
-    if (wmode == 2) { /* Q4_0 -> padded 20B blocks (uint32-aligned) on the device; source pages released after */
-        const size_t srb = (size_t)(d->K / 32) * Q4_BYTES, drb = (size_t)(d->K / 32) * 20;
+    if (d->wt >= 2) { /* Q4_0 -> padded 20B blocks, Q8_0 -> padded 36B blocks (uint32-aligned) on the device */
+        const int is8 = d->wt == 3;
+        const size_t srb = (size_t)(d->K / 32) * (is8 ? Q8_BYTES : Q4_BYTES);
+        const size_t drb = (size_t)(d->K / 32) * (is8 ? 36 : 20);
         size_t row = 0;
         uint8_t *pack = (uint8_t *)malloc((size_t)8192 * drb);
         for (int i = 0; i < nt; i++) {
@@ -2552,9 +2571,15 @@ static void dt_fill(const DT *d, const TI **ts, int nt) {
                 #pragma omp parallel for schedule(static)
                 for (int r = 0; r < nr; r++)
                     for (int blk = 0; blk < nb; blk++) {
-                        uint8_t *dst = pack + ((size_t)r * nb + blk) * 20;
-                        const uint8_t *sp = srcp + ((size_t)r * nb + blk) * Q4_BYTES;
-                        memcpy(dst, sp + 2, 16); memcpy(dst + 16, sp, 2); dst[18] = 0; dst[19] = 0;
+                        if (is8) {
+                            uint8_t *dst = pack + ((size_t)r * nb + blk) * 36;
+                            const uint8_t *sp = srcp + ((size_t)r * nb + blk) * Q8_BYTES;
+                            memcpy(dst, sp + 2, 32); memcpy(dst + 32, sp, 2); dst[34] = 0; dst[35] = 0;
+                        } else {
+                            uint8_t *dst = pack + ((size_t)r * nb + blk) * 20;
+                            const uint8_t *sp = srcp + ((size_t)r * nb + blk) * Q4_BYTES;
+                            memcpy(dst, sp + 2, 16); memcpy(dst + 16, sp, 2); dst[18] = 0; dst[19] = 0;
+                        }
                     }
                 CK(cudaMemcpy(d_q4buf + d->q4o + (row + r0) * drb, pack, (size_t)nr * drb, cudaMemcpyHostToDevice));
             }
@@ -2698,7 +2723,7 @@ static void load(void) {
     head = dt_alloc(&ht, 1);
     fprintf(stderr, "fwd35: weights %.1f MB planes + %.1f MB scales on the GPU\n", n_codes * 16 / 1048576.0, n_scales * 2 / 1048576.0);
     CK(cudaMalloc(&d_codes, n_codes * 16 + (2 << 20))); CK(cudaMalloc(&d_scales, n_scales * 2 + (1 << 20))); /* tail pad */
-    if (wmode == 2) { CK(cudaMalloc(&d_q4buf, q4_bytes_total + 4096)); li_on = 0; fprintf(stderr, "fwd35: Q4_0 weights %.1f MB raw on the GPU (no repack)\n", q4_bytes_total / 1048576.0); }
+    if (any_low) { CK(cudaMalloc(&d_q4buf, q4_bytes_total + 4096)); li_on = 0; fprintf(stderr, "fwd35: Q4_0/Q8_0 weights %.1f MB padded on the GPU (per-tensor qtype%s)\n", q4_bytes_total / 1048576.0, any_q8 ? ", Q8 present" : ""); }
     const double t0 = omp_get_wtime();
     for (int l = 0; l < NL; l++) {
         Layer *L = &Ls[l];
@@ -2713,7 +2738,19 @@ static void load(void) {
 /* host embedding: dequantized row, FWHT, signs (fwd35_ref embed) */
 static void embed(int id, float *x) {
     const int nb = E / 128;
-    if (wmode == 2) {
+    if (tok_t->type == T_Q8) {
+        const int nb32 = E / 32;
+        const uint8_t *row = tok_t->d + (size_t)id * nb32 * Q8_BYTES;
+        for (int i = 0; i < nb32; i++) {
+            const uint8_t *b = row + Q8_BYTES * i;
+            uint16_t dh; memcpy(&dh, b, 2);
+            const float d = f16f(dh);
+            float *y = x + 32 * i;
+            for (int j = 0; j < 32; j++) y[j] = (float)(int8_t)b[2 + j] * d;
+        }
+        return; /* NOHAD: no FWHT/signs on the residual stream */
+    }
+    if (tok_t->type == T_Q4) {
         const int nb32 = E / 32;
         const uint8_t *row = tok_t->d + (size_t)id * nb32 * Q4_BYTES;
         for (int i = 0; i < nb32; i++) {
@@ -2903,15 +2940,64 @@ __global__ void __launch_bounds__(128) k_q4g(const uint8_t *__restrict__ w, cons
         if (lane == 0) { float *yy = y + (size_t)t * ys + r; *yy = resid ? a + *yy : a; }
     }
 }
+template <int NT>
+__global__ void __launch_bounds__(128) k_q8g(const uint8_t *__restrict__ w, const uint8_t *__restrict__ q8,
+                                             int K, int N, float *y, int ys, int resid, int nt, int q8stride) {
+    /* warp per row; padded 36B blocks ([int8 codes x32][fp16 scale][pad]) and 36B Q8
+       activations make every read a uint32 */
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= N) return;
+    const int nb = K / 32, rb = nb * 36;
+    const uint8_t *row = w + (size_t)r * rb;
+    float acc[NT];
+    for (int t = 0; t < NT; t++) acc[t] = 0.0f;
+    for (int blk = lane; blk < nb; blk += 32) {
+        const uint32_t *cw = (const uint32_t *)(row + blk * 36);
+        __half dh2; memcpy(&dh2, row + blk * 36 + 32, 2);
+        const float dw = __half2float(dh2);
+        const uint32_t cw0 = cw[0], cw1 = cw[1], cw2 = cw[2], cw3 = cw[3];
+        const uint32_t cw4 = cw[4], cw5 = cw[5], cw6 = cw[6], cw7 = cw[7];
+        for (int t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const uint8_t *qb = q8 + (size_t)t * q8stride + blk * 36;
+            __half qh2; memcpy(&qh2, qb + 32, 2);
+            const float dx = __half2float(qh2);
+            const uint32_t *aw = (const uint32_t *)qb;
+            const uint32_t cws[8] = {cw0, cw1, cw2, cw3, cw4, cw5, cw6, cw7};
+            int s = 0;
+            #pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const uint32_t c = cws[u], a = aw[u];
+                s += (int)(int8_t)(c & 255u) * (int)(int8_t)(a & 255u);
+                s += (int)(int8_t)((c >> 8) & 255u) * (int)(int8_t)((a >> 8) & 255u);
+                s += (int)(int8_t)((c >> 16) & 255u) * (int)(int8_t)((a >> 16) & 255u);
+                s += (int)(int8_t)((c >> 24) & 255u) * (int)(int8_t)((a >> 24) & 255u);
+            }
+            acc[t] = fmaf(dw * dx, (float)s, acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; t++) {
+        if (t >= nt) break;
+        float a = acc[t];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(FULL, a, o);
+        if (lane == 0) { float *yy = y + (size_t)t * ys + r; *yy = resid ? a + *yy : a; }
+    }
+}
 static void q4_gemv(const DT *d, float *y, int resid, int nt, int ys) {
     const dim3 gr((d->N + 3) / 4);
     if (nt == 1) k_q4g<1><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
     else k_q4g<NTM><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
 }
+static void q8_gemv(const DT *d, float *y, int resid, int nt, int ys) {
+    const dim3 gr((d->N + 3) / 4);
+    if (nt == 1) k_q8g<1><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
+    else k_q8g<NTM><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
+}
 static int hg_on = 1; /* k_hg (fp16 pipe) for batches, else k_gemvN */
 static void gemv(const DT *d, float *y, int resid);
 static void gemvn(const DT *d, float *y, int resid, int nt, int ys) {
-    if (wmode == 2) { q4_gemv(d, y, resid, nt, ys); return; }
+    if (d->wt >= 2) { if (d->wt == 3) q8_gemv(d, y, resid, nt, ys); else q4_gemv(d, y, resid, nt, ys); return; }
     if (nt == 1) { gemv(d, y, resid); return; }
     if (!hg_on) {
         switch (d->K / 128) {
@@ -2939,7 +3025,7 @@ static void li_t(const DT *d, float *y, int resid) {
     k_li<G, W, PD><<<(d->N + 32 * W - 1) / (32 * W), 32 * W, 0, st>>>(d_codes + d->co, d_scales + d->so, d_pl, y, d->N, resid, gzc);
 }
 static void gemv(const DT *d, float *y, int resid) {
-    if (wmode == 2) { q4_gemv(d, y, resid, 1, 1); return; }
+    if (d->wt >= 2) { if (d->wt == 3) q8_gemv(d, y, resid, 1, 1); else q4_gemv(d, y, resid, 1, 1); return; }
     if (li_on) {
         switch (d->K / 128) {
         case 16: { static int pd = -1; if (pd < 0) pd = getenv("E_LI16") ? atoi(getenv("E_LI16")) : 2;
@@ -3343,9 +3429,166 @@ static int snap_read(const char *path) {
     return N;
 }
 
+
+/* ---- resident serve mode: in-memory prefix snapshot + OpenAI wrapper pipe ----
+   Two snapshot slots: slot 0 (long) = latest captured prefix, slot 1
+   (short) = shortest captured prefix.  A single-slot cache thrashes when
+   a coincidental consecutive-pair prefix overwrites the universal template
+   prefix: the next prompts then miss entirely (and, unlike pure KV, the
+   GDN/conv state cannot be truncated to a shorter prefix).  Lookup tries
+   long first, then short. */
+static cudaEvent_t q_evx[2];
+static int *q_cache_ids[2] = {NULL, NULL}; static int q_cache_len[2] = {0, 0};
+static uint8_t *q_snap[2] = {NULL, NULL}; static size_t q_snapbytes[2] = {0, 0};
+static int *q_prev_ids = NULL; static int q_prev_n = 0;
+
+static void q_snap_capture(int slot, int N) {
+    size_t need = 0;
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) need += (size_t)N * NKV * HD * 2 * 2;
+        else need += (size_t)NV * DS * DS * 4 + (size_t)3 * CH * 4;
+    }
+    if (q_snapbytes[slot] < need) { free(q_snap[slot]); q_snap[slot] = (uint8_t *)malloc(need); q_snapbytes[slot] = need; }
+    uint8_t *p = q_snap[slot];
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) {
+            const size_t nb = (size_t)N * NKV * HD * 2;
+            CK(cudaMemcpy(p, d_kc[Ls[l].fi], nb, cudaMemcpyDeviceToHost)); p += nb;
+            CK(cudaMemcpy(p, d_vc[Ls[l].fi], nb, cudaMemcpyDeviceToHost)); p += nb;
+        } else {
+            const size_t sb = (size_t)NV * DS * DS * 4, cb = (size_t)3 * CH * 4;
+            CK(cudaMemcpy(p, d_ssm[l], sb, cudaMemcpyDeviceToHost)); p += sb;
+            CK(cudaMemcpy(p, d_conv[l], cb, cudaMemcpyDeviceToHost)); p += cb;
+        }
+    }
+}
+static void q_snap_restore(int slot, int N) {
+    const uint8_t *p = q_snap[slot];
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) {
+            const size_t nb = (size_t)N * NKV * HD * 2;
+            CK(cudaMemcpy(d_kc[Ls[l].fi], p, nb, cudaMemcpyHostToDevice)); p += nb;
+            CK(cudaMemcpy(d_vc[Ls[l].fi], p, nb, cudaMemcpyHostToDevice)); p += nb;
+        } else {
+            const size_t sb = (size_t)NV * DS * DS * 4, cb = (size_t)3 * CH * 4;
+            CK(cudaMemcpy(d_ssm[l], p, sb, cudaMemcpyHostToDevice)); p += sb;
+            CK(cudaMemcpy(d_conv[l], p, cb, cudaMemcpyHostToDevice)); p += cb;
+        }
+    }
+}
+static void q_cache_capture(const int *ids, int target) {
+    q_snap_capture(0, target);
+    free(q_cache_ids[0]); q_cache_ids[0] = (int *)malloc(sizeof(int) * target);
+    memcpy(q_cache_ids[0], ids, sizeof(int) * target); q_cache_len[0] = target;
+    if (q_cache_len[1] == 0 || target < q_cache_len[1]) {
+        q_snap_capture(1, target);
+        free(q_cache_ids[1]); q_cache_ids[1] = (int *)malloc(sizeof(int) * target);
+        memcpy(q_cache_ids[1], ids, sizeof(int) * target); q_cache_len[1] = target;
+    }
+}
+static void q_state_reset(void) {
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) {
+            const size_t b = (size_t)CTX * NKV * HD * 2;
+            CK(cudaMemsetAsync(d_kc[Ls[l].fi], 0, b, st));
+            CK(cudaMemsetAsync(d_vc[Ls[l].fi], 0, b, st));
+        } else {
+            CK(cudaMemsetAsync(d_conv[l], 0, (size_t)3 * CH * 4, st));
+            CK(cudaMemsetAsync(d_ssm[l], 0, (size_t)NV * DS * DS * 4, st));
+        }
+    }
+}
+static int q_prefill_seg(const int *ids, int from, int to, int final_want, int pos_start,
+                         float *hx, int *hpos, int pch, int tiny) {
+    int pos = pos_start, chunk = 0;
+    for (int i = from; i < to;) {
+        const int nt = to - i < pch ? to - i : pch;
+        const int ci = chunk & 1;
+        float *hb = hx + (size_t)E * NTM * ci;
+        if (chunk >= 2) CK(cudaEventSynchronize(q_evx[ci]));
+        for (int t = 0; t < nt; t++) embed(ids[i + t], hb + (size_t)E * t);
+        hpos[pos] = pos;
+        CK(cudaMemcpyAsync(d_x, hb, 4 * (size_t)E * nt, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_pos, hpos + pos, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaEventRecord(q_evx[ci], st));
+        i += nt; pos += nt; chunk++;
+        run(nt, tiny, final_want && i == to ? 1 : 0);
+    }
+    return pos;
+}
+static void q_serve_loop(float *hx, int *hpos, int *hid, int pch) {
+    char *line = NULL; size_t cap = 0; ssize_t n;
+    int *ids = (int *)malloc(sizeof(int) * (CTX + 8));
+    int stop_ids[8];
+    while ((n = getline(&line, &cap, stdin)) > 0) {
+        char *p = line;
+        if (*p != 'R') { fprintf(stdout, "ERR badcmd\n"); fflush(stdout); continue; }
+        p++;
+        int max_new = (int)strtol(p, &p, 10);
+        int nstop = (int)strtol(p, &p, 10);
+        for (int i = 0; i < nstop && i < 8; i++) stop_ids[i] = (int)strtol(p, &p, 10);
+        int np = (int)strtol(p, &p, 10);
+        if (np <= 0 || np > CTX) { fprintf(stdout, "ERR prompt_len\n"); fflush(stdout); continue; }
+        for (int i = 0; i < np; i++) ids[i] = (int)strtol(p, &p, 10);
+        if (max_new < 1) max_new = 1;
+        if (max_new > 1024) max_new = 1024;
+        int lcp = 0;
+        while (lcp < np && lcp < q_prev_n && ids[lcp] == q_prev_ids[lcp]) lcp++;
+        int slot = -1;
+        for (int s = 0; s < 2; s++)
+            if (slot < 0 && q_cache_len[s] > 0 && q_cache_len[s] <= np && memcmp(ids, q_cache_ids[s], sizeof(int) * q_cache_len[s]) == 0) slot = s;
+        int use_cache = slot >= 0;
+        int start = use_cache ? q_cache_len[slot] : 0;
+        int target = 0;
+        if (lcp > start && lcp < np) target = lcp;
+        else if (lcp == np && np > 1 && lcp > start) target = np - 1;
+        if (target > np - 1) target = np - 1;
+        const int tiny = np >= 2 ? 1 : 0;
+        const double t0 = now();
+        int pos;
+        if (use_cache) { q_snap_restore(slot, q_cache_len[slot]); pos = q_cache_len[slot]; }
+        else { q_state_reset(); pos = 0; }
+        if (target > pos) {
+            pos = q_prefill_seg(ids, pos, target, 0, pos, hx, hpos, pch, tiny);
+            CK(cudaStreamSynchronize(st));
+            q_cache_capture(ids, target);
+        }
+        pos = q_prefill_seg(ids, pos, np, 1, pos, hx, hpos, pch, tiny);
+        CK(cudaMemcpyAsync(hid, d_out, 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        const double t1 = now();
+        int out_ids[1024], gout = 0, cur = *hid;
+        double t2 = t1;
+        for (int s = 0; s < max_new; s++) {
+            out_ids[gout++] = cur;
+            int stop = 0; for (int i = 0; i < nstop && i < 8; i++) if (cur == stop_ids[i]) stop = 1;
+            if (stop || s + 1 >= max_new) break;
+            embed(cur, hx);
+            hpos[pos] = pos;
+            CK(cudaMemcpyAsync(d_x, hx, 4 * (size_t)E, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_pos, hpos + pos, 4, cudaMemcpyHostToDevice, st));
+            pos++;
+            run(1, 0, 1);
+            CK(cudaMemcpyAsync(hid, d_out, 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            cur = *hid;
+            t2 = now();
+        }
+        fprintf(stdout, "OK %d %.3f %.3f %d %d", gout, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0, use_cache ? 1 : 0, np - start);
+        for (int i = 0; i < gout; i++) fprintf(stdout, " %d", out_ids[i]);
+        fprintf(stdout, "\n"); fflush(stdout);
+        free(q_prev_ids); q_prev_ids = (int *)malloc(sizeof(int) * np);
+        memcpy(q_prev_ids, ids, sizeof(int) * np); q_prev_n = np;
+    }
+    free(line); free(ids);
+    for (int s = 0; s < 2; s++) { free(q_cache_ids[s]); free(q_snap[s]); }
+    free(q_prev_ids);
+}
+
 int main(int argc, char **argv) {
     const double tstart = now();
-    if (argc < 4) { fprintf(stderr, "usage: %s model.gguf N id id ...\n", argv[0]); return 1; }
+    const int serve = getenv("E_SERVE") ? atoi(getenv("E_SERVE")) : 0;
+    if (argc < (serve ? 2 : 4)) { fprintf(stderr, "usage: %s model.gguf N id id ... (or E_SERVE=1 model.gguf)\n", argv[0]); return 1; }
     if (getenv("E_CTX")) CTX = atoi(getenv("E_CTX"));
     if (getenv("E_GRAPH")) use_graph = atoi(getenv("E_GRAPH"));
     CK(cudaFree(0));
@@ -3359,7 +3602,7 @@ int main(int argc, char **argv) {
     gguf_open(argv[1]);
     if (getenv("E_RPCHK")) rp_chk = atoi(getenv("E_RPCHK"));
     load();
-    int N = atoi(argv[2]); const int np = argc - 3;
+    int N = serve ? 0 : atoi(argv[2]); const int np = serve ? 0 : argc - 3;
     EOS_ID = (int)kv_int("tokenizer.ggml.eos_token_id", 248046);
     ROPE_TS = powf(ROPE_BASE, -2.0f / NROT);
     FSC = 1.0f / sqrtf((float)BS);
@@ -3385,7 +3628,7 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_pv, 4 * 64 * NTM)); CK(cudaMalloc(&d_pi, 4 * 64 * NTM)); CK(cudaMalloc(&d_out, 4 * NTM));
     CK(cudaMalloc(&d_pos, 4));
     CK(cudaMalloc(&d_pl, 4 * (size_t)NTM * PLS));
-    if (wmode == 2) { q8_stride = q4_kmax / 32 * 36; CK(cudaMalloc(&d_q8, (size_t)NTM * q8_stride)); CK(cudaMalloc(&d_scratch, 4 * (size_t)NTM * (BIG > q4_kmax ? BIG : q4_kmax))); }
+    if (any_low) { q8_stride = q4_kmax / 32 * 36; CK(cudaMalloc(&d_q8, (size_t)NTM * q8_stride)); CK(cudaMalloc(&d_scratch, 4 * (size_t)NTM * (BIG > q4_kmax ? BIG : q4_kmax))); }
     d_conv = (float **)calloc(NL, sizeof(float *)); d_ssm = (float **)calloc(NL, sizeof(float *));
     d_kc = (__half **)calloc(NL, sizeof(__half *)); d_vc = (__half **)calloc(NL, sizeof(__half *));
     size_t stbytes = 0;
@@ -3406,7 +3649,7 @@ int main(int argc, char **argv) {
     CK(cudaEventCreateWithFlags(&evf, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&evj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_zc, 4 * (size_t)E)); CK(cudaMemset(d_zc, 0xff, 4 * (size_t)E)); CK(cudaMalloc(&d_ssq, 8)); CK(cudaMalloc(&d_ssqn, 8 * NTM));
     float *hx; CK(cudaMallocHost(&hx, sizeof(float) * E * NTM * 2)); /* two prompt staging buffers */
-    int *hpos; CK(cudaMallocHost(&hpos, sizeof(int) * (np + N + 1)));
+    int *hpos; CK(cudaMallocHost(&hpos, sizeof(int) * (serve ? (CTX + 8) : (np + N + 2))));
     int *hid; CK(cudaMallocHost(&hid, sizeof(int) * NTM));
     float *hl = NULL;
     const char *dump = getenv("E_DUMP");
@@ -3466,6 +3709,12 @@ int main(int argc, char **argv) {
     if (use_graph && !tdf) {
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal)); /* warm the occupancy queries */
         cudaGraph_t g; enqueue(2, tiny, 2); enqueue(1, tiny, 1); CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphDestroy(g));
+    }
+    if (serve) {
+        CK(cudaEventCreateWithFlags(&q_evx[0], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&q_evx[1], cudaEventDisableTiming));
+        q_serve_loop(hx, hpos, hid, pch);
+        return 0;
     }
     int pos = 0;
     int snapN = getenv("E_SNAP_PREFIX") ? atoi(getenv("E_SNAP_PREFIX")) : 0;

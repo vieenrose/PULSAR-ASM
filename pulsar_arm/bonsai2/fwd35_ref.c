@@ -159,7 +159,9 @@ static const TI *tget(const char *n, int must) {
 #define PQ2_BYTES 34   /* d(fp16) qs[32] per 128 weights, 2-bit code q, weight (q-1)*d */
 #define T_Q4 2
 #define Q4_BYTES 18   /* d(fp16) qs[16] per 32 weights, code-8 */
-typedef struct { const uint8_t *w; int K, N, wt; } PT; /* wt: 0=PTQ1 1=PQ2 2=Q4_0 */
+#define T_Q8 8
+#define Q8_BYTES 34   /* d(fp16) qs[32] per 32 weights, int8 */
+typedef struct { const uint8_t *w; int K, N, wt; } PT; /* wt: 0=PTQ1 1=PQ2 2=Q4_0 3=Q8_0 */
 static int NOHAD, NO_GATE, QK_AFTER_ROPE; /* pulsar.* kv flags (0 = Bonsai behaviour) */
 typedef struct {
     int full, fi;
@@ -178,8 +180,8 @@ static int8_t LUT[256][5];
 
 static PT pt(const char *n) {
     const TI *t = tget(n, 1);
-    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4) { fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0\n", n, t->type); exit(1); }
-    PT p = { t->d, (int)t->ne[0], (int)t->ne[1], t->type == T_PQ2 ? 1 : t->type == T_Q4 ? 2 : 0 }; return p;
+    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4 && t->type != T_Q8) { fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0/Q8_0\n", n, t->type); exit(1); }
+    PT p = { t->d, (int)t->ne[0], (int)t->ne[1], t->type == T_PQ2 ? 1 : t->type == T_Q4 ? 2 : t->type == T_Q8 ? 3 : 0 }; return p;
 }
 static const float *f32t(const char *n, int must) {
     const TI *t = tget(n, must); if (!t) return NULL;
@@ -402,10 +404,29 @@ static float dot_q4(const uint8_t *row, int nb32, const Q8 *y) {
     }
     return sumf;
 }
+// Q8_0 x Q8_0: per 32-block integer sum of q8_i8 * q8_i8, same fma chain as dot_q4
+static float dot_q8(const uint8_t *row, int nb32, const Q8 *y) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb32; i++) {
+        const uint8_t *b = row + Q8_BYTES * i;
+        const int8_t *q = y->q + 32 * i;
+        int s = 0;
+        for (int j = 0; j < 32; j++) s += (int)(int8_t)b[2 + j] * (int)q[j];
+        uint16_t dh; memcpy(&dh, b, 2);
+        sumf = fmaf(f16f(dh) * y->d[i], (float)s, sumf);
+    }
+    return sumf;
+}
 static Q8 qa;   // scratch for the quantized activation
 static void gemv(const PT *W, const float *xt, float *y) {   // xt: already transformed
     q8(xt, W->K, &qa);
     const int nb = W->K / 128;
+    if (W->wt == 3) {
+        const size_t rb = (size_t)(W->K / 32) * Q8_BYTES;
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < W->N; r++) y[r] = dot_q8(W->w + rb * r, W->K / 32, &qa);
+        return;
+    }
     const size_t rb = (size_t)nb * (W->wt == 1 ? PQ2_BYTES : W->wt == 2 ? Q4_BYTES * 4 : PTQ_BYTES);
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < W->N; r++) y[r] = W->wt == 1 ? dot_pq2(W->w + rb * r, nb, &qa) : W->wt == 2 ? dot_q4(W->w + rb * r, W->K / 32, &qa) : dot_ptq(W->w + rb * r, nb, &qa);
@@ -418,6 +439,19 @@ static uint16_t **kc, **vc; // per full layer: [CTX][NKV*HD] f16
 
 static void embed(int id, float *x) {
     const int nb = E / 128;
+    if (tok_embd.wt == 3) {
+        const int nb32 = E / 32;
+        const uint8_t *row = tok_embd.w + (size_t)id * nb32 * Q8_BYTES;
+        for (int i = 0; i < nb32; i++) {
+            const uint8_t *b = row + Q8_BYTES * i;
+            uint16_t dh; memcpy(&dh, b, 2);
+            const float d = f16f(dh);
+            float *y = x + 32 * i;
+            for (int j = 0; j < 32; j++) y[j] = (float)(int8_t)b[2 + j] * d;
+        }
+        if (!NOHAD) { fwht(x, E); const float *s = signs_for(E); for (int i = 0; i < E; i++) x[i] = x[i] * s[i]; }
+        return;
+    }
     if (tok_embd.wt == 2) {
         const int nb32 = E / 32;
         const uint8_t *row = tok_embd.w + (size_t)id * nb32 * Q4_BYTES;
