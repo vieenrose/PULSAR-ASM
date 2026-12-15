@@ -1640,7 +1640,7 @@ __constant__ int c_kperm;
 __device__ __forceinline__ int kix(int d) { return c_kperm ? (d & 31) * 8 + (d >> 5) : d; }
 // q/k rms_norm + imrope on the first nrot dims; k and v go to the f16 cache at pos
 __global__ void k_qk(const float *buf, const float *qn, const float *kn, const int *posp, float *qo,
-                     __half *kc, __half *vc, int NH, int NKV, int nrot, float ts, float eps, int bs_) {
+                     __half *kc, __half *vc, int NH, int NKV, int nrot, float ts, float eps, int bs_, int qk_after) {
     __shared__ float sh[8][256];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int hh = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -1650,21 +1650,30 @@ __global__ void k_qk(const float *buf, const float *qn, const float *kn, const i
     const bool isq = hh < NH;
     const float *x = isq ? buf + hh * 512 : buf + NH * 512 + (hh - NH) * 256;
     const float *w = isq ? qn : kn;
-    const double s = wsum_sq(x, 256, lane);
-    const float sc = rms_scale(s, 256, eps);
     float *y = sh[warp];
-    for (int i = lane; i < 256; i += 32) y[i] = (x[i] * sc) * w[i];
-    __syncwarp();
-    const int half = nrot / 2;
-    if (lane < half) {
-        float th = (float)pos;
-        for (int t = 0; t < lane; t++) th *= ts;
-        const float c = gm_cosf(th), sn = gm_sincos_sinf(th);  // fork: GCC-fused sincosf
-        const float x0 = y[lane], x1 = y[lane + half];
-        y[lane] = fmaf(x0, c, -(x1 * sn));
-        y[lane + half] = fmaf(x0, sn, x1 * c);
+    if (!qk_after) {
+        const double s = wsum_sq(x, 256, lane);
+        const float sc = rms_scale(s, 256, eps);
+        for (int i = lane; i < 256; i += 32) y[i] = (x[i] * sc) * w[i];
+    } else {
+        for (int i = lane; i < 256; i += 32) y[i] = x[i];
     }
     __syncwarp();
+    const int half = nrot / 2;
+    for (int i = lane; i < half; i += 32) {
+        float th = (float)pos; for (int t = 0; t < i; t++) th *= ts;
+        const float c = gm_cosf(th), sn = gm_sincos_sinf(th);  // fork: GCC-fused sincosf
+        const float x0 = y[i], x1 = y[i + half];
+        y[i] = fmaf(x0, c, -(x1 * sn));
+        y[i + half] = fmaf(x0, sn, x1 * c);
+    }
+    __syncwarp();
+    if (qk_after) {
+        const double s = wsum_sq(y, 256, lane);
+        const float sc = rms_scale(s, 256, eps);
+        for (int i = lane; i < 256; i += 32) y[i] = (y[i] * sc) * w[i];
+        __syncwarp();
+    }
     if (isq) {
         for (int i = lane; i < 256; i += 32) qo[hh * 256 + i] = y[i];
     } else {
@@ -2402,16 +2411,21 @@ __global__ void k_argmax2(const float *pv, const int *pi, int n, int *out) {
 #define PTQ_BYTES 28   /* qs[24] qh[2] d(fp16) per 128 weights */
 #define T_PQ2 142
 #define PQ2_BYTES 34   /* d(fp16) qs[32] per 128 weights, 2-bit code q, weight q - 1 */
+#define T_Q4 2
+#define Q4_BYTES 18   /* d(fp16) qs[16] per 32 weights, code-8 */
 static int wpq2 = -1, wbytes = PTQ_BYTES; /* weight format of the GGUF (all ternary tensors alike) */
-typedef struct { const TI *t; int K, N; size_t co, so; } DT;   /* device tensor: uint4 / half offsets */
+static int wmode = -1; /* 0=PTQ1_0 1=PQ2_0 2=Q4_0 (uniform per file) */
+static int nohad_s = 0; /* pulsar.nohad: plain activations, no FWHT/signs (HF weights) */
+static uint8_t *d_q4buf; static size_t q4_bytes_total; static int q4_kmax;
+typedef struct { const TI *t; int K, N; size_t co, so, q4o; } DT;   /* device tensor: uint4 / half offsets; q4o: Q4_0 byte offset */
 typedef struct {
-    int full;
+    int full, fi;
     float *attn_norm, *post_norm, *ssm_a, *ssm_alpha, *ssm_beta, *conv1d, *dt_bias, *ssm_norm, *q_norm, *k_norm;
     DT in, out, ffu, ffd;   /* in: qkv+gate | q+k+v merged; out: ssm_out | wo; ffu: gate+up; ffd: down */
 } Layer;
 
 static int NL, E, FF, NH, NKV, HD = 256, NV, NK, DS = 128, INNER, CH, NROT, VOCAB, BS, GROUPED, TIED, CTX = 4096;
-static float EPS, ROPE_BASE, ROPE_TS, FSC;
+static float EPS, ROPE_BASE, ROPE_TS, FSC, ATTN_SCALE;
 static Layer *Ls;
 static const TI *tok_t;
 static DT head;
@@ -2428,9 +2442,10 @@ static size_t n_codes, n_scales;
 
 static const TI *ptq(const char *n) {
     const TI *t = tget(n, 1);
-    if (t->type != T_PTQ1 && t->type != T_PQ2) { fprintf(stderr, "%s: type %u, want PTQ1_0 or PQ2_0\n", n, t->type); exit(1); }
-    if (wpq2 < 0) { wpq2 = t->type == T_PQ2; wbytes = wpq2 ? PQ2_BYTES : PTQ_BYTES; }
-    else if (wpq2 != (t->type == T_PQ2)) { fprintf(stderr, "%s: mixed PTQ1_0 / PQ2_0 tensors\n", n); exit(1); }
+    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4) { fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0\n", n, t->type); exit(1); }
+    const int m = t->type == T_PQ2 ? 1 : t->type == T_Q4 ? 2 : 0;
+    if (wmode < 0) { wmode = m; wpq2 = m == 1; wbytes = wpq2 ? PQ2_BYTES : PTQ_BYTES; }
+    else if (wmode != m) { fprintf(stderr, "%s: mixed weight types\n", n); exit(1); }
     return t;
 }
 static float *f32d(const char *n) {
@@ -2446,7 +2461,14 @@ static int sign_ix(int w) {
 }
 /* merged device tensor: the listed PTQ1 tensors' rows back to back (same K) */
 static DT dt_alloc(const TI **ts, int nt) {
-    DT d; d.t = NULL; d.K = (int)ts[0]->ne[0]; d.N = 0; d.co = n_codes; d.so = n_scales;
+    DT d; d.t = NULL; d.K = (int)ts[0]->ne[0]; d.N = 0; d.co = n_codes; d.so = n_scales; d.q4o = 0;
+    if (wmode == 2) { /* Q4_0: raw rows, byte accounting only; no repack at load */
+        for (int i = 0; i < nt; i++) d.N += (int)ts[i]->ne[1];
+        d.q4o = (q4_bytes_total + 15) & ~(size_t)15;
+        q4_bytes_total = d.q4o + (size_t)d.N * (d.K / 32) * 20; /* padded Q4 block: 2B scale + 16B codes + 2B pad */
+        if (d.K > q4_kmax) q4_kmax = d.K;
+        return d;
+    }
     for (int i = 0; i < nt; i++) {
         if ((int)ts[i]->ne[0] != d.K) { fprintf(stderr, "merge: K mismatch\n"); exit(1); }
         d.N += (int)ts[i]->ne[1];
@@ -2517,6 +2539,32 @@ static void repack_rows(const uint8_t *src, int K, int nrows, uint32_t *codes, u
     }
 }
 static void dt_fill(const DT *d, const TI **ts, int nt) {
+    if (wmode == 2) { /* Q4_0 -> padded 20B blocks (uint32-aligned) on the device; source pages released after */
+        const size_t srb = (size_t)(d->K / 32) * Q4_BYTES, drb = (size_t)(d->K / 32) * 20;
+        size_t row = 0;
+        uint8_t *pack = (uint8_t *)malloc((size_t)8192 * drb);
+        for (int i = 0; i < nt; i++) {
+            const int N = (int)ts[i]->ne[1];
+            for (int r0 = 0; r0 < N; r0 += 8192) {
+                const int nr = N - r0 < 8192 ? N - r0 : 8192;
+                const uint8_t *srcp = ts[i]->d + (size_t)r0 * srb;
+                const int nb = d->K / 32;
+                #pragma omp parallel for schedule(static)
+                for (int r = 0; r < nr; r++)
+                    for (int blk = 0; blk < nb; blk++) {
+                        uint8_t *dst = pack + ((size_t)r * nb + blk) * 20;
+                        const uint8_t *sp = srcp + ((size_t)r * nb + blk) * Q4_BYTES;
+                        memcpy(dst, sp + 2, 16); memcpy(dst + 16, sp, 2); dst[18] = 0; dst[19] = 0;
+                    }
+                CK(cudaMemcpy(d_q4buf + d->q4o + (row + r0) * drb, pack, (size_t)nr * drb, cudaMemcpyHostToDevice));
+            }
+            uintptr_t a = (uintptr_t)ts[i]->d & ~(uintptr_t)4095, e = (uintptr_t)(ts[i]->d + (size_t)N * srb) & ~(uintptr_t)4095;
+            if (ts[i] != tok_t && e > a) madvise((void *)a, e - a, MADV_DONTNEED);
+            row += N;
+        }
+        free(pack);
+        return;
+    }
     const int G = d->K / 128, CHUNK = 8192;
     uint32_t *hc = (uint32_t *)malloc((size_t)CHUNK * 8 * G * 4);
     uint16_t *hs = (uint16_t *)malloc((size_t)CHUNK * G * 2);
@@ -2573,15 +2621,19 @@ static void load(void) {
     NROT = kv_int("qwen35.rope.dimension_count", 64);
     EPS = kv_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
     ROPE_BASE = kv_f32("qwen35.rope.freq_base", 1e7f);
+    ATTN_SCALE = kv_f32("pulsar.attn_scale", 0.0f);
     const int fai = kv_int("qwen35.full_attention_interval", 4);
     BS = kv_int("prism.hadamard.block_size", 0);
     GROUPED = kv_int("prism.hadamard.gdn_v_grouped", 0);
     TIED = kv_int("prism.hadamard.tied_output", 0);
-    if (!BS || kv_int("qwen35.ssm.conv_kernel", 4) != 4 || HD != 256 || DS != 128 || INNER != NV * DS ||
-        NROT > 64 || NH % NKV || BS > 4096) {
+    nohad_s = kv_int("pulsar.nohad", 0);
+    if ((!BS && !nohad_s) || kv_int("qwen35.ssm.conv_kernel", 4) != 4 || HD != 256 || DS != 128 || INNER != NV * DS ||
+        NROT > (nohad_s ? 256 : 64) || NH % NKV || BS > 4096) {
         fprintf(stderr, "unsupported config\n"); exit(1);
     }
-    uint64_t nw, nv; const int32_t *sw = kv_i32arr("prism.hadamard.sign_widths", &nw);
+    if (!BS) BS = 1; /* NOHAD: FWHT paths never run */
+    if (!nohad_s) {
+    uint64_t nw = 0, nv = 0; const int32_t *sw = kv_i32arr("prism.hadamard.sign_widths", &nw);
     const int32_t *sv = kv_i32arr("prism.hadamard.sign_values", &nv);
     uint64_t o = 0;
     for (uint64_t i = 0; i < nw; i++) {
@@ -2592,6 +2644,7 @@ static void load(void) {
         o += swi; nsign++;
     }
     if (o != nv) { fprintf(stderr, "sign_values length\n"); exit(1); }
+    }
     static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
     for (int v = 0; v < 256; v++)
         for (int n = 0; n < 5; n++) {
@@ -2611,11 +2664,13 @@ static void load(void) {
         }
     tok_t = ptq("token_embd.weight"); VOCAB = (int)tok_t->ne[1];
     Ls = (Layer *)calloc(NL, sizeof(Layer));
+    int nfi_s = 0;
     /* pass 1: layout; pass 2: fill */
     const TI *lt[64][4][3]; int lnt[64][4];
     for (int l = 0; l < NL; l++) {
         Layer *L = &Ls[l];
         L->full = ((l + 1) % fai) == 0;
+        L->fi = L->full ? nfi_s++ : -1;
 #define N_(s) (snprintf(a, sizeof a, "blk.%d." s, l), a)
         if (L->full) {
             lt[l][0][0] = ptq(N_("attn_q.weight")); lt[l][0][1] = ptq(N_("attn_k.weight"));
@@ -2643,6 +2698,7 @@ static void load(void) {
     head = dt_alloc(&ht, 1);
     fprintf(stderr, "fwd35: weights %.1f MB planes + %.1f MB scales on the GPU\n", n_codes * 16 / 1048576.0, n_scales * 2 / 1048576.0);
     CK(cudaMalloc(&d_codes, n_codes * 16 + (2 << 20))); CK(cudaMalloc(&d_scales, n_scales * 2 + (1 << 20))); /* tail pad */
+    if (wmode == 2) { CK(cudaMalloc(&d_q4buf, q4_bytes_total + 4096)); li_on = 0; fprintf(stderr, "fwd35: Q4_0 weights %.1f MB raw on the GPU (no repack)\n", q4_bytes_total / 1048576.0); }
     const double t0 = omp_get_wtime();
     for (int l = 0; l < NL; l++) {
         Layer *L = &Ls[l];
@@ -2657,6 +2713,18 @@ static void load(void) {
 /* host embedding: dequantized row, FWHT, signs (fwd35_ref embed) */
 static void embed(int id, float *x) {
     const int nb = E / 128;
+    if (wmode == 2) {
+        const int nb32 = E / 32;
+        const uint8_t *row = tok_t->d + (size_t)id * nb32 * Q4_BYTES;
+        for (int i = 0; i < nb32; i++) {
+            const uint8_t *b = row + Q4_BYTES * i;
+            uint16_t dh; memcpy(&dh, b, 2);
+            const float d = f16f(dh);
+            float *y = x + 32 * i;
+            for (int j = 0; j < 16; j++) { y[2 * j] = (float)((b[2 + j] & 15) - 8) * d; y[2 * j + 1] = (float)((b[2 + j] >> 4) - 8) * d; }
+        }
+        return; /* NOHAD: no FWHT/signs on the residual stream */
+    }
     const uint8_t *row = tok_t->d + (size_t)id * nb * wbytes;
     for (int i = 0; i < nb && wpq2; i++) {
         const uint8_t *b = row + PQ2_BYTES * i;
@@ -2673,6 +2741,7 @@ static void embed(int id, float *x) {
         for (int n = 0; n < 5; n++) for (int m = 0; m < 8; m++) y[o++] = (float)LUT[b[16 + m]][n] * d;
         for (int n = 0; n < 4; n++) for (int h = 0; h < 2; h++) y[o++] = (float)LUT[b[24 + h]][n] * d;
     }
+    if (nohad_s) return;
     for (int b0 = 0; b0 < E; b0 += BS) {
         float *v = x + b0;
         for (int j = 0; j < BS; j++) v[j] = v[j] * FSC;
@@ -2742,9 +2811,107 @@ static void gemvP_t(const DT *d, float *y, int resid, int nt, int ys) {
     k_gemvN<G, WR, TPB, RB, NTM><<<nblk, 32 * WR * TPB, 0, st>>>(d_codes + d->co, d_scales + d->so, d_pl, PLS, y, ys,
                                                                   d->N, resid, nt);
 }
+/* ---- NOHAD plain activations + Q4_0 GEMV (pulsar.nohad=1) ----
+   Activations: plain RMSNorm to d_xn (float, for GDN/alpha/beta readers) plus a
+   standard GGML Q8_0 block buffer d_q8 (per 32: fp16 scale + 32 int8) consumed by
+   k_q4g. Weights: raw Q4_0 rows in d_q4buf (dt_fill memcpy, no load-time repack). */
+static uint8_t *d_q8; static int q8_stride; static float *d_scratch;
+__global__ void __launch_bounds__(256) k_norm_plain(const float *x, const float *w, float *xn, int E, float eps) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    __shared__ double sh[256];
+    double s = 0.0;
+    for (int i = tid; i < E; i += 256) { const double v = x[(size_t)t * E + i]; s += v * v; }
+    sh[tid] = s; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
+    const float sc = 1.0f / sqrtf((float)(sh[0] / E) + eps);
+    for (int i = tid; i < E; i += 256) xn[(size_t)t * E + i] = (x[(size_t)t * E + i] * sc) * w[i];
+}
+__global__ void __launch_bounds__(32) k_q8qnt(const float *xf, uint8_t *q8, int n, int stride, int istride) {
+    const int lane = threadIdx.x & 31, blk = blockIdx.x % (n / 32), tok = blockIdx.x / (n / 32);
+    const float *v = xf + (size_t)tok * istride + blk * 32;
+    float am = fabsf(v[lane]);
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_down_sync(FULL, am, o));
+    am = __shfl_sync(FULL, am, 0);
+    const float d = am / 127.0f;
+    const float id = am != 0.0f ? 127.0f / am : 0.0f;
+    uint8_t *out = q8 + (size_t)tok * stride + blk * 36;
+    const __half ds = __float2half_rn(d);
+    memcpy(out + 32, &ds, 2);
+    out[lane] = (uint8_t)(int8_t)rintf(v[lane] * id);
+}
+__global__ void k_perm_copy(const float *a, float *b, int n, int nt, int NK_, int NV_) { /* GDN v-grouped permute, DS=128 */
+    const int rep = NV_ / NK_;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nt * n; idx += gridDim.x * blockDim.x) {
+        const int t = idx / n, i = idx % n, h = i / 128, j = i % 128;
+        /* inverse of ref xform perm: o[DS*(r+rep*k)+j] = x[DS*(k+NK*r)+j] */
+        const int kk = h / rep, rr = h % rep;
+        b[(size_t)t * n + i] = a[(size_t)t * n + (kk + NK_ * rr) * 128 + j];
+    }
+}
+__global__ void k_silu_mul(const float *a, float *out, int n, int nt, int astride, int up_off) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nt * n; idx += gridDim.x * blockDim.x) {
+        const int t = idx / n, i = idx % n;
+        const float g = a[(size_t)t * astride + i], u = a[(size_t)t * astride + up_off + i];
+        out[idx] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+template <int NT>
+__global__ void __launch_bounds__(128) k_q4g(const uint8_t *__restrict__ w, const uint8_t *__restrict__ q8,
+                                             int K, int N, float *y, int ys, int resid, int nt, int q8stride) {
+    /* warp per row; lane owns blocks lane, lane+32, ...; padded layouts make every
+       load a uint32: weights 20B/blk ([scale][codes x16][pad]), activations
+       36B/blk ([codes x32][scale][pad]) */
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= N) return;
+    const int nb = K / 32, rb = nb * 20;
+    const uint8_t *row = w + (size_t)r * rb;
+    float acc[NT];
+    for (int t = 0; t < NT; t++) acc[t] = 0.0f;
+    for (int blk = lane; blk < nb; blk += 32) {
+        const uint32_t *b32 = (const uint32_t *)(row + blk * 20);
+        __half dh2; memcpy(&dh2, row + blk * 20 + 16, 2);
+        const float dw = __half2float(dh2);
+        const uint32_t cw0 = b32[0], cw1 = b32[1], cw2 = b32[2], cw3 = b32[3];
+        for (int t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const uint8_t *qb = q8 + (size_t)t * q8stride + blk * 36;
+            __half qh2; memcpy(&qh2, qb + 32, 2);
+            const float dx = __half2float(qh2);
+            const uint32_t *aw = (const uint32_t *)qb;
+            int s = 0;
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const uint32_t c = u == 0 ? cw0 : u == 1 ? cw1 : u == 2 ? cw2 : cw3;
+                const uint32_t a0 = aw[2 * u], a1 = aw[2 * u + 1];
+                s += ((int)(c & 15u) - 8) * (int)(int8_t)(a0 & 255u);
+                s += ((int)((c >> 4) & 15u) - 8) * (int)(int8_t)((a0 >> 8) & 255u);
+                s += ((int)((c >> 8) & 15u) - 8) * (int)(int8_t)((a0 >> 16) & 255u);
+                s += ((int)((c >> 12) & 15u) - 8) * (int)(int8_t)((a0 >> 24) & 255u);
+                s += ((int)((c >> 16) & 15u) - 8) * (int)(int8_t)(a1 & 255u);
+                s += ((int)((c >> 20) & 15u) - 8) * (int)(int8_t)((a1 >> 8) & 255u);
+                s += ((int)((c >> 24) & 15u) - 8) * (int)(int8_t)((a1 >> 16) & 255u);
+                s += ((int)((c >> 28) & 15u) - 8) * (int)(int8_t)((a1 >> 24) & 255u);
+            }
+            acc[t] = fmaf(dw * dx, (float)s, acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; t++) {
+        if (t >= nt) break;
+        float a = acc[t];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(FULL, a, o);
+        if (lane == 0) { float *yy = y + (size_t)t * ys + r; *yy = resid ? a + *yy : a; }
+    }
+}
+static void q4_gemv(const DT *d, float *y, int resid, int nt, int ys) {
+    const dim3 gr((d->N + 3) / 4);
+    if (nt == 1) k_q4g<1><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
+    else k_q4g<NTM><<<gr, 128, 0, st>>>(d_q4buf + d->q4o, d_q8, d->K, d->N, y, ys, resid, nt, q8_stride);
+}
 static int hg_on = 1; /* k_hg (fp16 pipe) for batches, else k_gemvN */
 static void gemv(const DT *d, float *y, int resid);
 static void gemvn(const DT *d, float *y, int resid, int nt, int ys) {
+    if (wmode == 2) { q4_gemv(d, y, resid, nt, ys); return; }
     if (nt == 1) { gemv(d, y, resid); return; }
     if (!hg_on) {
         switch (d->K / 128) {
@@ -2772,6 +2939,7 @@ static void li_t(const DT *d, float *y, int resid) {
     k_li<G, W, PD><<<(d->N + 32 * W - 1) / (32 * W), 32 * W, 0, st>>>(d_codes + d->co, d_scales + d->so, d_pl, y, d->N, resid, gzc);
 }
 static void gemv(const DT *d, float *y, int resid) {
+    if (wmode == 2) { q4_gemv(d, y, resid, 1, 1); return; }
     if (li_on) {
         switch (d->K / 128) {
         case 16: { static int pd = -1; if (pd < 0) pd = getenv("E_LI16") ? atoi(getenv("E_LI16")) : 2;
@@ -2884,6 +3052,12 @@ static int xqw_on = 1; /* E_XQW: warp-form FWHT + Q8_0 (k_xqw, k_norm_xqw) */
 static int xqw_q1 = 2, xqw_qn = 4; /* E_XQWD / E_XQWP: elements per lane at one token / a token batch (16 / Q warps per Hadamard block) */
 #define XQW_SW(Q, CALL) switch (Q) { case 1: CALL(1); break; case 2: CALL(2); break; case 4: CALL(4); break; case 8: CALL(8); break; default: CALL(16); }
 static void norm_xq(const float *x, const float *w, float *xn, int nt) {
+    if (nohad_s) { /* plain RMSNorm -> xn (float) and Q8_0 blocks -> d_q8 for k_q4g */
+        float *dst = xn ? xn : d_scratch;
+        k_norm_plain<<<nt, 256, 0, st>>>(x, w, dst, E, EPS);
+        k_q8qnt<<<nt * (E / 32), 32, 0, st>>>(dst, d_q8, E, q8_stride, E);
+        return;
+    }
     const double *sp = ssq_ready && nt == 1 && x == d_x ? d_ssq : NULL;
     if (!sp && nt > 1 && ssqn_on == 2 && E <= 4096) {
         if (E <= 2560) k_ssqb<5><<<nt, 512, 0, st>>>(x, E, d_ssqn); else k_ssqb<8><<<nt, 512, 0, st>>>(x, E, d_ssqn);
@@ -2910,6 +3084,17 @@ static void norm_xq(const float *x, const float *w, float *xn, int nt) {
     k_norm_xq<<<dim3(E / BS, nt), T, BS * 4, st>>>(x, w, E, EPS, xn, sign_d[sign_ix(E)], BS, FSC, d_pl, PLS, sp);
 }
 static void xq(const float *a, const float *b, int mode, int n, int as, int nt) {
+    if (nohad_s) { /* plain (optionally permuted / SwiGLU) copy -> Q8_0 blocks for k_q4g */
+        if (mode == 2) { /* silu(gate)*up: gate at a[t*as], up at a[t*as+n] (b = a+n base) */
+            k_silu_mul<<<(nt * n + 255) / 256, 256, 0, st>>>(a, d_scratch, n, nt, as, n);
+            k_q8qnt<<<nt * (n / 32), 32, 0, st>>>(d_scratch, d_q8, n, q8_stride, n);
+            return;
+        }
+        const float *src = a;
+        if (mode == 1) { float *dst = b ? const_cast<float *>(b) : d_scratch; k_perm_copy<<<(nt * n + 255) / 256, 256, 0, st>>>(a, dst, n, nt, NK, NV); src = dst; }
+        k_q8qnt<<<nt * (n / 32), 32, 0, st>>>(src, d_q8, n, q8_stride, as);
+        return;
+    }
     if (xqw_on && BS == 512) {
         const int nb = n / BS, q = nt == 1 ? xqw_q1 : xqw_qn, hb = q >= 4 ? q / 4 : 1;
 #define XQ(Q) k_xqw<16, Q><<<dim3((nb + hb - 1) / hb, nt), 32 * (16 / Q) * hb, 0, st>>>(a, b, mode, sign_d[sign_ix(n)], FSC, d_pl, NK, NV / NK, as, PLS, nb)
@@ -2943,7 +3128,8 @@ static int gtr_on = 1; /* E_GTR: k_gdnc's row sums of a warp with the transposed
 static int gdn_c = 1, gdn_crw = 8, gdn_cnw = 4; /* chunked k_gdnc for nt > 1 (E_GDNC, E_GCRW, E_GCNW) */ /* rows per warp chain, warps per block (128 % (rw * nw) == 0) */
 static void enqueue(int nt, int tiny, int want) {
     ssq_ready = 0;
-    const float gscale = 1.0f / sqrtf((float)DS), ascale = 1.0f / sqrtf((float)HD);
+    const float gscale = 1.0f / sqrtf((float)DS), ascale = ATTN_SCALE > 0 ? ATTN_SCALE : 1.0f / sqrtf((float)HD);
+    static int ldbg = -1; if (ldbg < 0) ldbg = getenv("E_LDBG") ? 1 : 0;
     for (int l = 0; l < NL; l++) {
         Layer *L = &Ls[l];
         norm_xq(d_x, L->attn_norm, d_xn, nt);
@@ -2994,9 +3180,9 @@ static void enqueue(int nt, int tiny, int want) {
             xq(d_g, NULL, GROUPED && NV > NK ? 1 : 0, INNER, INNER, nt);
             gemv_res(&L->out, nt);
         } else {
-            const int fi = l / 4;
+            const int fi = L->fi;
             k_qk<<<dim3((NH + NKV + 3) / 4, nt), 128, 0, st>>>(d_buf, L->q_norm, L->k_norm, d_pos, d_q, d_kc[fi], d_vc[fi],
-                                                             NH, NKV, NROT, ROPE_TS, EPS, BIG);
+                                                             NH, NKV, NROT, ROPE_TS, EPS, BIG, kv_int("pulsar.qk_after_rope", 0));
             tdump("Qcur-%d", l, d_q, NH * HD);
             if (fa_split) {
                 const dim3 gs(NKV * ((CTX + 255) / 256), nt);
@@ -3098,6 +3284,65 @@ static void run(int nt, int tiny, int want) {
     CK(cudaGraphLaunch(*e, st));
 }
 
+/* ---- prefix snapshot (E_SNAP_PREFIX=n E_SNAP_FILE=f / E_LOAD_PREFIX=f) ----
+   Copies the recurrent state after n prompt tokens (full-layer K/V caches for
+   positions [0,n), GDN recurrent states and conv rings) to/from a file, so a
+   restarted process can skip re-prefilling the fixed system prefix. The caller
+   must guarantee the prompt's first n ids are the same ones snapshotted. */
+static void snap_write(const char *path, int N) {
+    FILE *f = fopen(path, "wb"); if (!f) { perror(path); exit(1); }
+    fwrite("PULSAR-SNAP1", 1, 12, f);
+    uint32_t hdr[4] = {(uint32_t)N, (uint32_t)NL, (uint32_t)NKV, (uint32_t)HD};
+    fwrite(hdr, 4, 4, f);
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) {
+            const size_t nb = (size_t)N * NKV * HD * 2;
+            uint8_t *hb = (uint8_t *)malloc(nb);
+            CK(cudaMemcpy(hb, d_kc[Ls[l].fi], nb, cudaMemcpyDeviceToHost)); fwrite(hb, 1, nb, f);
+            CK(cudaMemcpy(hb, d_vc[Ls[l].fi], nb, cudaMemcpyDeviceToHost)); fwrite(hb, 1, nb, f);
+            free(hb);
+        } else {
+            const size_t sb = (size_t)NV * DS * DS * 4, cb = (size_t)3 * CH * 4;
+            uint8_t *hb = (uint8_t *)malloc(sb > cb ? sb : cb);
+            CK(cudaMemcpy(hb, d_ssm[l], sb, cudaMemcpyDeviceToHost)); fwrite(hb, 1, sb, f);
+            CK(cudaMemcpy(hb, d_conv[l], cb, cudaMemcpyDeviceToHost)); fwrite(hb, 1, cb, f);
+            free(hb);
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "fwd35: prefix snapshot %d tok -> %s\n", N, path);
+}
+static int snap_read(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) { perror(path); exit(1); }
+    char magic[13] = {0};
+    if (fread(magic, 1, 12, f) != 12 || memcmp(magic, "PULSAR-SNAP1", 12)) { fprintf(stderr, "bad snapshot %s\n", path); exit(1); }
+    uint32_t hdr[4]; if (fread(hdr, 4, 4, f) != 4) exit(1);
+    const int N = (int)hdr[0];
+    if ((int)hdr[1] != NL || (int)hdr[2] != NKV || (int)hdr[3] != HD || N > CTX) { fprintf(stderr, "snapshot mismatch\n"); exit(1); }
+    for (int l = 0; l < NL; l++) {
+        if (Ls[l].full) {
+            const size_t nb = (size_t)N * NKV * HD * 2;
+            uint8_t *hb = (uint8_t *)malloc(nb);
+            if (fread(hb, 1, nb, f) != nb) exit(1);
+            CK(cudaMemcpy(d_kc[Ls[l].fi], hb, nb, cudaMemcpyHostToDevice));
+            if (fread(hb, 1, nb, f) != nb) exit(1);
+            CK(cudaMemcpy(d_vc[Ls[l].fi], hb, nb, cudaMemcpyHostToDevice));
+            free(hb);
+        } else {
+            const size_t sb = (size_t)NV * DS * DS * 4, cb = (size_t)3 * CH * 4;
+            uint8_t *hb = (uint8_t *)malloc(sb > cb ? sb : cb);
+            if (fread(hb, 1, sb, f) != sb) exit(1);
+            CK(cudaMemcpy(d_ssm[l], hb, sb, cudaMemcpyHostToDevice));
+            if (fread(hb, 1, cb, f) != cb) exit(1);
+            CK(cudaMemcpy(d_conv[l], hb, cb, cudaMemcpyHostToDevice));
+            free(hb);
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "fwd35: prefix snapshot loaded (%d tok) from %s\n", N, path);
+    return N;
+}
+
 int main(int argc, char **argv) {
     const double tstart = now();
     if (argc < 4) { fprintf(stderr, "usage: %s model.gguf N id id ...\n", argv[0]); return 1; }
@@ -3140,14 +3385,15 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&d_pv, 4 * 64 * NTM)); CK(cudaMalloc(&d_pi, 4 * 64 * NTM)); CK(cudaMalloc(&d_out, 4 * NTM));
     CK(cudaMalloc(&d_pos, 4));
     CK(cudaMalloc(&d_pl, 4 * (size_t)NTM * PLS));
+    if (wmode == 2) { q8_stride = q4_kmax / 32 * 36; CK(cudaMalloc(&d_q8, (size_t)NTM * q8_stride)); CK(cudaMalloc(&d_scratch, 4 * (size_t)NTM * (BIG > q4_kmax ? BIG : q4_kmax))); }
     d_conv = (float **)calloc(NL, sizeof(float *)); d_ssm = (float **)calloc(NL, sizeof(float *));
     d_kc = (__half **)calloc(NL, sizeof(__half *)); d_vc = (__half **)calloc(NL, sizeof(__half *));
     size_t stbytes = 0;
     for (int l = 0; l < NL; l++) {
         if (Ls[l].full) {
             const size_t b = (size_t)CTX * NKV * HD * 2;
-            CK(cudaMalloc(&d_kc[l / 4], b)); CK(cudaMalloc(&d_vc[l / 4], b));
-            CK(cudaMemset(d_kc[l / 4], 0, b)); CK(cudaMemset(d_vc[l / 4], 0, b)); stbytes += 2 * b;
+            CK(cudaMalloc(&d_kc[Ls[l].fi], b)); CK(cudaMalloc(&d_vc[Ls[l].fi], b));
+            CK(cudaMemset(d_kc[Ls[l].fi], 0, b)); CK(cudaMemset(d_vc[Ls[l].fi], 0, b)); stbytes += 2 * b;
         } else {
             CK(cudaMalloc(&d_conv[l], 4 * (size_t)3 * CH)); CK(cudaMemset(d_conv[l], 0, 4 * (size_t)3 * CH));
             CK(cudaMalloc(&d_ssm[l], 4 * (size_t)NV * DS * DS)); CK(cudaMemset(d_ssm[l], 0, 4 * (size_t)NV * DS * DS));
@@ -3222,6 +3468,9 @@ int main(int argc, char **argv) {
         cudaGraph_t g; enqueue(2, tiny, 2); enqueue(1, tiny, 1); CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphDestroy(g));
     }
     int pos = 0;
+    int snapN = getenv("E_SNAP_PREFIX") ? atoi(getenv("E_SNAP_PREFIX")) : 0;
+    const char *snapf = getenv("E_SNAP_FILE");
+    if (const char *loadf = getenv("E_LOAD_PREFIX")) pos = snap_read(loadf);
     tcur = 0;
     /* demo switches, stream unchanged: E_STEPMS=1 prints each token's step time, E_STOP=1 ends
        after the end-of-turn id (it is printed; later steps are not run) */
@@ -3232,7 +3481,7 @@ int main(int argc, char **argv) {
     cudaEvent_t evx[2];
     for (int k = 0; k < 2; k++) CK(cudaEventCreateWithFlags(&evx[k], cudaEventDisableTiming));
     int chunk = 0;
-    for (int i = 0; i < np;) {
+    for (int i = pos; i < np;) {
         const int nt = np - i < pch ? np - i : pch;
         /* ping-pong staging: the host embeds chunk k + 1 while the GPU runs chunk k; a buffer is
            rewritten only after the copy that read it two chunks ago has completed */
@@ -3245,6 +3494,7 @@ int main(int argc, char **argv) {
         CK(cudaEventRecord(evx[chunk & 1], st));
         i += nt; pos += nt; chunk++;
         run(nt, tiny, i == np ? 1 : 0);
+        if (snapN && pos == snapN) { CK(cudaStreamSynchronize(st)); snap_write(snapf ? snapf : "prefix.snap", snapN); snapN = 0; }
     }
     CK(cudaMemcpyAsync(hid, d_out, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));

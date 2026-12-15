@@ -155,16 +155,21 @@ static const TI *tget(const char *n, int must) {
 #define T_F32 0
 #define T_PTQ1 143
 #define PTQ_BYTES 28   /* qs[24] qh[2] d(fp16) per 128 weights */
-typedef struct { const uint8_t *w; int K, N; } PT;
+#define T_PQ2 142
+#define PQ2_BYTES 34   /* d(fp16) qs[32] per 128 weights, 2-bit code q, weight (q-1)*d */
+#define T_Q4 2
+#define Q4_BYTES 18   /* d(fp16) qs[16] per 32 weights, code-8 */
+typedef struct { const uint8_t *w; int K, N, wt; } PT; /* wt: 0=PTQ1 1=PQ2 2=Q4_0 */
+static int NOHAD, NO_GATE, QK_AFTER_ROPE; /* pulsar.* kv flags (0 = Bonsai behaviour) */
 typedef struct {
-    int full;
+    int full, fi;
     const float *attn_norm, *post_norm;
     PT qkv, gate, ssm_out, wq, wk, wv, wo, ffn_gate, ffn_up, ffn_down;
     const float *ssm_a, *ssm_alpha, *ssm_beta, *conv1d, *dt_bias, *ssm_norm, *q_norm, *k_norm;
 } Layer;
 
 static int NL, E, FF, NH, NKV, HD = 256, NV, NK, DS = 128, INNER, CH, NROT, VOCAB, BS, GROUPED, TIED, CTX = 4096;
-static float EPS, ROPE_BASE;
+static float EPS, ROPE_BASE, ATTN_SCALE;
 static Layer *Ls;
 static PT tok_embd, out_w;
 static const float *out_norm;
@@ -173,8 +178,8 @@ static int8_t LUT[256][5];
 
 static PT pt(const char *n) {
     const TI *t = tget(n, 1);
-    if (t->type != T_PTQ1) { fprintf(stderr, "%s: type %u, want PTQ1_0\n", n, t->type); exit(1); }
-    PT p = { t->d, (int)t->ne[0], (int)t->ne[1] }; return p;
+    if (t->type != T_PTQ1 && t->type != T_PQ2 && t->type != T_Q4) { fprintf(stderr, "%s: type %u, want PTQ1_0/PQ2_0/Q4_0\n", n, t->type); exit(1); }
+    PT p = { t->d, (int)t->ne[0], (int)t->ne[1], t->type == T_PQ2 ? 1 : t->type == T_Q4 ? 2 : 0 }; return p;
 }
 static const float *f32t(const char *n, int must) {
     const TI *t = tget(n, must); if (!t) return NULL;
@@ -198,14 +203,18 @@ static void load(void) {
     NROT = kv_int("qwen35.rope.dimension_count", 64);
     EPS = kv_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
     ROPE_BASE = kv_f32("qwen35.rope.freq_base", 1e7f);
+    ATTN_SCALE = kv_f32("pulsar.attn_scale", 0.0f);
     int fai = kv_int("qwen35.full_attention_interval", 4);
     BS = kv_int("prism.hadamard.block_size", 0);
     GROUPED = kv_int("prism.hadamard.gdn_v_grouped", 0);
     TIED = kv_int("prism.hadamard.tied_output", 0);
-    if (!BS || kv_int("qwen35.ssm.conv_kernel", 4) != 4 || HD != 256 || DS != 128 || INNER != NV * DS) {
+    NOHAD = kv_int("pulsar.nohad", 0); NO_GATE = kv_int("pulsar.no_gate", 0); QK_AFTER_ROPE = kv_int("pulsar.qk_after_rope", 0);
+    if ((!BS && !NOHAD) || kv_int("qwen35.ssm.conv_kernel", 4) != 4 || HD > 256 || (fai > 1 && HD != 256) || DS != 128 || INNER != NV * DS) {
         fprintf(stderr, "unsupported config\n"); exit(1);
     }
-    uint64_t nw, nv; const int32_t *sw = kv_i32arr("prism.hadamard.sign_widths", &nw);
+    if (!BS) BS = 1; /* NOHAD: FWHT never runs */
+    if (!NOHAD) {
+    uint64_t nw = 0, nv = 0; const int32_t *sw = kv_i32arr("prism.hadamard.sign_widths", &nw);
     const int32_t *sv = kv_i32arr("prism.hadamard.sign_values", &nv);
     uint64_t o = 0;
     for (uint64_t i = 0; i < nw; i++) {
@@ -214,13 +223,16 @@ static void load(void) {
         o += swi; nsign++;
     }
     if (o != nv) { fprintf(stderr, "sign_values length\n"); exit(1); }
+    }
     tok_embd = pt("token_embd.weight"); VOCAB = tok_embd.N;
     out_w = TIED ? tok_embd : pt("output.weight");
     out_norm = f32t("output_norm.weight", 1);
     Ls = calloc(NL, sizeof(Layer));
+    int nfi = 0;
     for (int l = 0; l < NL; l++) {
         Layer *L = &Ls[l];
         L->full = ((l + 1) % fai) == 0;
+        L->fi = L->full ? nfi++ : -1;
 #define N_(s) (snprintf(a, sizeof a, "blk.%d." s, l), a)
         L->attn_norm = f32t(N_("attn_norm.weight"), 1);
         L->post_norm = f32t(N_("post_attention_norm.weight"), 1);
@@ -325,6 +337,7 @@ static void xform(const float *x, int n, float *o, int perm) {
             for (int r = 0; r < rep; r++)
                 memcpy(o + DS * (r + rep * k), x + DS * (k + NK * r), sizeof(float) * DS);
     } else memcpy(o, x, sizeof(float) * n);
+    if (NOHAD) return; /* plain HF weights: identity activation transform */
     const float *s = signs_for(n);
     for (int i = 0; i < n; i++) o[i] = o[i] * s[i];
     fwht(o, n);
@@ -361,13 +374,41 @@ static float dot_ptq(const uint8_t *row, int nb, const Q8 *y) {
     }
     return sumf;
 }
+// PQ2_0 x Q8_0: same int-sum + fma chain shape as dot_ptq; value = code-1 in {-1,0,1,2}
+static float dot_pq2(const uint8_t *row, int nb, const Q8 *y) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const uint8_t *b = row + PQ2_BYTES * i;
+        const int8_t *q = y->q + 128 * i;
+        int s[4] = {0, 0, 0, 0};
+        for (int j = 0; j < 128; j++) { const int code = (b[2 + (j >> 2)] >> (2 * (j & 3))) & 3; s[j >> 5] += (code - 1) * q[j]; }
+        float sumi = 0.0f;
+        for (int k = 0; k < 4; k++) sumi = fmaf(y->d[4 * i + k], (float)s[k], sumi);
+        uint16_t dh; memcpy(&dh, b, 2);
+        sumf = fmaf(f16f(dh), sumi, sumf);
+    }
+    return sumf;
+}
+// Q4_0 x Q8_0: per 32-block integer sum of (code-8)*q8, fma chain per block
+static float dot_q4(const uint8_t *row, int nb32, const Q8 *y) {
+    float sumf = 0.0f;
+    for (int i = 0; i < nb32; i++) {
+        const uint8_t *b = row + Q4_BYTES * i;
+        const int8_t *q = y->q + 32 * i;
+        int s = 0;
+        for (int j = 0; j < 16; j++) { const int c0 = (b[2 + j] & 15) - 8, c1 = (b[2 + j] >> 4) - 8; s += c0 * q[2 * j] + c1 * q[2 * j + 1]; }
+        uint16_t dh; memcpy(&dh, b, 2);
+        sumf = fmaf(f16f(dh) * y->d[i], (float)s, sumf);
+    }
+    return sumf;
+}
 static Q8 qa;   // scratch for the quantized activation
 static void gemv(const PT *W, const float *xt, float *y) {   // xt: already transformed
     q8(xt, W->K, &qa);
     const int nb = W->K / 128;
-    const size_t rb = (size_t)nb * PTQ_BYTES;
+    const size_t rb = (size_t)nb * (W->wt == 1 ? PQ2_BYTES : W->wt == 2 ? Q4_BYTES * 4 : PTQ_BYTES);
     #pragma omp parallel for schedule(static)
-    for (int r = 0; r < W->N; r++) y[r] = dot_ptq(W->w + rb * r, nb, &qa);
+    for (int r = 0; r < W->N; r++) y[r] = W->wt == 1 ? dot_pq2(W->w + rb * r, nb, &qa) : W->wt == 2 ? dot_q4(W->w + rb * r, W->K / 32, &qa) : dot_ptq(W->w + rb * r, nb, &qa);
 }
 
 /* ---------------- state ---------------- */
@@ -377,6 +418,31 @@ static uint16_t **kc, **vc; // per full layer: [CTX][NKV*HD] f16
 
 static void embed(int id, float *x) {
     const int nb = E / 128;
+    if (tok_embd.wt == 2) {
+        const int nb32 = E / 32;
+        const uint8_t *row = tok_embd.w + (size_t)id * nb32 * Q4_BYTES;
+        for (int i = 0; i < nb32; i++) {
+            const uint8_t *b = row + Q4_BYTES * i;
+            uint16_t dh; memcpy(&dh, b, 2);
+            const float d = f16f(dh);
+            float *y = x + 32 * i;
+            for (int j = 0; j < 16; j++) { y[2 * j] = (float)((b[2 + j] & 15) - 8) * d; y[2 * j + 1] = (float)((b[2 + j] >> 4) - 8) * d; }
+        }
+        if (!NOHAD) { fwht(x, E); const float *s = signs_for(E); for (int i = 0; i < E; i++) x[i] = x[i] * s[i]; }
+        return;
+    }
+    if (tok_embd.wt == 1) {
+        const uint8_t *row = tok_embd.w + (size_t)id * nb * PQ2_BYTES;
+        for (int i = 0; i < nb; i++) {
+            const uint8_t *b = row + PQ2_BYTES * i;
+            uint16_t dh; memcpy(&dh, b, 2);
+            const float d = f16f(dh);
+            float *y = x + 128 * i;
+            for (int j = 0; j < 128; j++) y[j] = (float)(((b[2 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1) * d;
+        }
+        if (!NOHAD) { fwht(x, E); const float *s = signs_for(E); for (int i = 0; i < E; i++) x[i] = x[i] * s[i]; }
+        return;
+    }
     const uint8_t *row = tok_embd.w + (size_t)id * nb * PTQ_BYTES;
     for (int i = 0; i < nb; i++) {
         const uint8_t *b = row + PTQ_BYTES * i;
@@ -387,9 +453,7 @@ static void embed(int id, float *x) {
         for (int n = 0; n < 5; n++) for (int m = 0; m < 8; m++) y[o++] = (float)LUT[b[16 + m]][n] * d;
         for (int n = 0; n < 4; n++) for (int h = 0; h < 2; h++) y[o++] = (float)LUT[b[24 + h]][n] * d;
     }
-    fwht(x, E);
-    const float *s = signs_for(E);
-    for (int i = 0; i < E; i++) x[i] = x[i] * s[i];
+    if (!NOHAD) { fwht(x, E); const float *s = signs_for(E); for (int i = 0; i < E; i++) x[i] = x[i] * s[i]; }
 }
 
 // R_TDUMP=file R_TSTEP=s: dump named intermediates of the forward that yields step s's
@@ -480,7 +544,7 @@ static void rope(float *v, int pos) {
 }
 
 static void layer_full(int l, Layer *L, float *x, int pos) {
-    const int fi = l / 4;
+    const int fi = L->fi;
     float *qf = t1, *kk = t2, *vv = t3, *att = t4;
     rmsnorm(x, L->attn_norm, xn, E);
     xform(xn, E, xt, 0);
@@ -488,18 +552,24 @@ static void layer_full(int l, Layer *L, float *x, int pos) {
     gemv(&L->wk, xt, kk);
     gemv(&L->wv, xt, vv);
     float *q = ffa;   // NH*HD normed + roped queries
-    for (int h = 0; h < NH; h++) { rmsnorm(qf + h * 2 * HD, L->q_norm, q + h * HD, HD); rope(q + h * HD, pos); }
+    const int HQ = NO_GATE ? HD : 2 * HD; /* q rows per head in qf */
+    for (int h = 0; h < NH; h++) {
+        if (QK_AFTER_ROPE) { memcpy(q + h * HD, qf + h * HQ, sizeof(float) * HD); rope(q + h * HD, pos); rmsnorm(q + h * HD, L->q_norm, q + h * HD, HD); }
+        else { rmsnorm(qf + h * HQ, L->q_norm, q + h * HD, HD); rope(q + h * HD, pos); }
+    }
     tdump("Qcur-%d", l, q, NH * HD);
     float kdump[2048];
     for (int h = 0; h < NKV; h++) {
-        float kn[256]; rmsnorm(kk + h * HD, L->k_norm, kn, HD); rope(kn, pos);
-        memcpy(kdump + h * HD, kn, sizeof kn);
+        float kn[256];
+        if (QK_AFTER_ROPE) { memcpy(kn, kk + h * HD, sizeof(float) * HD); rope(kn, pos); rmsnorm(kn, L->k_norm, kn, HD); }
+        else { rmsnorm(kk + h * HD, L->k_norm, kn, HD); rope(kn, pos); }
+        memcpy(kdump + h * HD, kn, sizeof(float) * HD);
         for (int d = 0; d < HD; d++) { kc[fi][(size_t)pos * NKV * HD + h * HD + d] = ff16(kn[d]);
                                        vc[fi][(size_t)pos * NKV * HD + h * HD + d] = ff16(vv[h * HD + d]); }
     }
     tdump("k_cache_in-%d", l, kdump, NKV * HD);
     static float fao[8192];
-    const float scale = 1.0f / sqrtf((float)HD);
+    const float scale = ATTN_SCALE > 0 ? ATTN_SCALE : 1.0f / sqrtf((float)HD);
     const int grp = NH / NKV;
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < NH; h++) {
@@ -531,8 +601,8 @@ static void layer_full(int l, Layer *L, float *x, int pos) {
         const float Si = S == 0.0f ? 0.0f : 1.0f / S;
         for (int d = 0; d < HD; d++) acc[d] = f16f(vk[d]) * Si;
         memcpy(fao + h * HD, acc, sizeof acc);
-        const float *gt = qf + h * 2 * HD + HD;
-        for (int d = 0; d < HD; d++) att[h * HD + d] = acc[d] * sigm(gt[d]);
+        const float *gt = qf + h * HQ + HD;
+        for (int d = 0; d < HD; d++) att[h * HD + d] = NO_GATE ? acc[d] : acc[d] * sigm(gt[d]);
     }
     xform(att, NH * HD, xt, 0);
     tdump("fa_out-%d", l, fao, NH * HD);
@@ -590,7 +660,7 @@ int main(int argc, char **argv) {
     kc = calloc(NL, sizeof(uint16_t *)); vc = calloc(NL, sizeof(uint16_t *));
     for (int l = 0; l < NL; l++) {
         if (Ls[l].full) {
-            kc[l / 4] = calloc((size_t)CTX * NKV * HD, 2); vc[l / 4] = calloc((size_t)CTX * NKV * HD, 2);
+            kc[Ls[l].fi] = calloc((size_t)CTX * NKV * HD, 2); vc[Ls[l].fi] = calloc((size_t)CTX * NKV * HD, 2);
         } else {
             conv_st[l] = calloc((size_t)3 * CH, sizeof(float));
             ssm_st[l] = calloc((size_t)NV * DS * DS, sizeof(float));
