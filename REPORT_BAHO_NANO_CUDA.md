@@ -352,4 +352,4 @@ nvcc -O3 -gencode arch=compute_53,code=sm_53 --fmad=false \
 ## 11. Push
 
 Pushed to `vieenrose/PULSAR-ASM` branch `baho-v2-jetson-nano`:
-code commit `__CODE_COMMIT__` (+ this report update on top).
+code commit `1ca14895030923c247707e09e880f1ac382b6ec1` (+ this report update on top).
