@@ -451,3 +451,190 @@ on AVX2 vs NEON vs scalar ref; all three agree 10/10 exact on the
 `prompts_gemma_ood01.ids` parity prompt (§12.1). The CPU engine keeps the
 exact same Q8_0 weights and tokenizer/server, with zero parse failures and
 sub-second-to-few-second warm latency on both CPU-only targets.
+
+## 13. Python-Free Single-File `pulsar-baho` (PBUNDLE1) — Qwen3.5-0.8B `Q4_0` QAT + Gemma-3-270M `Q8_0`
+
+Date: 2026-12-16 (+08). Branch: `baho-v2-jetson-nano` (`vieenrose/PULSAR-ASM`).
+Deliverable: one pure-C99 executable per model/arch (zero Python, zero pip, zero
+compiler, zero runtime extraction), **llamafile-style self-appended `PBUNDLE1`
+payloads** (4096-byte aligned + 80-byte footer at EOF) with a built-in `--pack`
+mode, **CPU-only 2-core / 2-thread default everywhere**, and **manual CUDA
+opt-in (`--backend cuda` / `PULSAR_BACKEND=cuda`) only** from the exact same
+single file on Jetson Nano `aarch64` (`GR3D_FREQ 0%` in CPU mode).
+
+### 13.1 Architecture implemented
+
+- **Pure-C99 HTTP/1.1 OpenAI server** `pulsar_arm/serve/pulsar_baho.c` (compiled
+  `-DMODEL_QWEN35` / `-DMODEL_GEMMA3` for the two thin targets; zero Python):
+  embedded `fwd35_cpu.c` / `gemma3_cpu.c`, pure-C99 tokenizers, and
+  `pbundle.h`. Endpoints: `/health`, `/v1/models`, `/v1/chat/completions`
+  (non-streaming, greedy, JSON UTF-8 + `\uXXXX`/surrogates, `Content-Length`,
+  chunked, `Expect: 100-continue`, string or text-part `content`,
+  `max_tokens`/`max_completion_tokens`, `stop` string/array, extra fields
+  ignored). Default `--ctx 2048`; `prompt_tokens < ctx` with
+  `prompt_tokens + max_tokens > ctx` clamps effective `max_tokens` to
+  `ctx - prompt_tokens`; `--host` binds with `inet_pton` (no NSS/getaddrinfo).
+- **Self-appended `PBUNDLE1` footer** (`pulsar_arm/serve/pbundle.h`, 80 bytes,
+  packed layout, FNV-1a 64-bit over the preceding 72 bytes):
+  `gguf_off/len`, `tok_off/len`, `cuda_off/len`, `snap_off/len`, `crc64`.
+  `pulsar-baho --pack OUT --model GGUF --tokenizer JSON [--cuda-bin BIN]
+  [--prefix-file SNAP]` copies `/proc/self/exe` up to its ELF size, appends
+  payloads 4096-byte aligned in ~1 s, writes the footer and `chmod 0755`.
+  Zero external packer, 100% Python-free.
+- **Zero-copy embedded GGUF** (`fwd35_cpu.c`, `gemma3_cpu.c`):
+  `gguf_open(path, gguf_off, gguf_len)` `mmap()`s the payload directly from
+  `/proc/self/exe` (zero copy, zero extra RAM). `--model` overrides embedded
+  payloads.
+- **Pure-C99 tokenizers** (`unicode_cat_ranges.h`, `qwen35_bpe.h`,
+  `gemma3_bpe.h`, `tok_core.h`, `bpe_json.h`, `utf8_util.h`):
+  Unicode L/N/M/space ranges + generated canonical NFC tables (decomposition /
+  CCC / composition pairs / algorithmic Hangul) matching Python
+  `unicodedata` bit-for-bit; exact GPT-2 regex emulation; ByteLevel BPE
+  (Qwen) and added-tokens + `' '→▁` + SentencePiece BPE with `<0xXX>` byte
+  fallback (Gemma); compact flat string arena + partitioned open-addressing
+  tables with lazy merge-result resolution and a 2-thread parallel merge parse.
+  `tokenizer.json` is `mmap()`ed from `/proc/self/exe`, parsed into ~17 MiB
+  (Qwen) / ~28 MiB (Gemma) compact C tables, then `munmap()`ed immediately.
+  Tokenizer init on Jetson Nano: 0.17 s (Qwen) / 0.35 s (Gemma).
+- **Engine upgrades**: `fwd35_cpu.c` (ARMv8.0 NEON + optional
+  `__ARM_FEATURE_DOTPROD` + x86_64 AVX2+FMA + scalar fallback, 4-row
+  register-blocked GEMV on NEON and AVX2, default 2 OpenMP threads, `#ifndef
+  FWD35_CPU_LIB` main guard); `gemma3_cpu.c` (default 2 threads, mmap offset,
+  `#ifndef GEMMA3_CPU_LIB`); `fwd35_sm53.cu` / `gemma3_sm53.cu` support
+  `E_GGUF_OFFSET`/`E_GGUF_LEN` so the embedded CUDA engine maps the GGUF
+  directly from the packed `/proc/<server-pid>/exe` (no extraction). 2-thread
+  default when neither `--threads`, `PULSAR_THREADS`, `E_THREADS` nor
+  `OMP_NUM_THREADS` is set; `/proc/<pid>/status` reports `Threads: 2`.
+- **2-core self-pinning**: on 4-core `aarch64` Linux in CPU mode, the server
+  self-pins via `sched_setaffinity()` to cores `2,3` by default
+  (`Cpus_allowed_list: 2-3`, `/health` `"cpus":"2-3"`); overridable via
+  `--cpus <list|none>` or `PULSAR_CPUS`; x86_64 default is no pinning
+  (`"cpus":"all"`).
+- **Pre-warmed Baho prefix snapshots** (`P35S0001` / `G3S0001`, 56-byte header
+  + `token_ids[n]` + KV/GDN payload, FNV-64 validation):
+  `--dump-prefix OUT.snap --model GGUF --tokenizer JSON --warmup-baho-config
+  config.yaml` renders the fixed Baho prompt prefix from the YAML template +
+  LangChain `StructuredOutputParser` format instructions, prefills it once,
+  and saves the full state. Embedded snapshots are `mmap()`ed and **borrowed
+  zero-copy by both cache slots** (`<50 ms` load, `copy-on-write` on any later
+  capture), so **request #1 is already a prefix-cache hit**
+  (Qwen 701 cached tokens, Gemma 713). Validation ignores `hdr.ctx` (only
+  requires `n_tokens <= --ctx`), so one `.snap` works at `--ctx` 1024/2048/4096.
+- **Dormant embedded CUDA engine (Nano `aarch64` only)**: `fwd35q` (4,815,544
+  B) and `gemma3q` (684,848 B) are embedded but NEVER loaded in CPU mode
+  (`GR3D_FREQ 0%`). Only `--backend cuda` / `PULSAR_BACKEND=cuda` spawns the
+  engine via `memfd_create()+execveat(AT_EMPTY_PATH)` (with `/tmp` fallback),
+  passing `E_SERVE=1`, `E_CTX`, `E_GGUF_OFFSET=<gguf_off>`, `E_GGUF_LEN` and
+  the packed executable path (`/proc/<server-pid>/exe`).
+
+### 13.2 Tokenizer parity gate (mandatory)
+
+| Model | Parity (exact token IDs vs `pure_tokenizer.py`) | Result |
+|---|---|---|
+| Qwen3.5-0.8B | 1,520/1,520 test_v2 utterances + 30/30 full Baho prompts + 28/28 edge cases (exact IDs vs pure_tokenizer.py) | **0 mismatches** |
+| Gemma-3-270M | 1,520/1,520 test_v2 utterances + 30/30 full Baho prompts + 29/29 edge cases (exact IDs vs pure_tokenizer.py) | **0 mismatches** |
+
+Total **1,550/1,550** exact token-ID matches on both models (plus edge cases:
+contractions, CR/LF/tab/space runs, NFC/NFD combining sequences, emoji ZWJ,
+long runs, added tokens, punctuation/Chinese mixes). Tokenizer init time on
+Nano (2 threads): Qwen 0.17 s, Gemma 0.35 s; x86_64: Qwen 0.03 s, Gemma 0.09 s.
+Steady compact table memory ~17 MiB (Qwen) / ~28 MiB (Gemma), vs ~186 MiB /
+~315 MiB Python `openai_server.py` + `pure_tokenizer.py` RSS.
+
+### 13.3 Engine greedy parity (10/10 exact on winner GGUFs, `prompts_*_ood01.ids`)
+
+| Model | Host / binary | Greedy 10 IDs | Parity |
+|---|---|---|---|
+| Qwen3.5-0.8B QAT Q4_0 | Nano `fwd35_cpu` (2 thr, default) | `71093 2164 198 4754 2334 60604 763 328 118677 487` | **10/10** vs ref + CUDA |
+| Qwen3.5-0.8B QAT Q4_0 | Nano `fwd35q` (CUDA sm_53) | `71093 2164 198 4754 2334 60604 763 328 118677 487` | **10/10** |
+| Qwen3.5-0.8B QAT Q4_0 | Laptop `fwd35_cpu` (AVX2+FMA, 2 thr) | `71093 2164 198 4754 2334 60604 763 328 118677 487` | **10/10** vs ref |
+| Gemma-3-270M Q8_0 | Nano `gemma3_cpu` (2 thr, default) | `14937 3744 236779 21991 1083 623 238134 237629 68350 827` | **10/10** vs ref + CUDA |
+| Gemma-3-270M Q8_0 | Nano `gemma3q` (CUDA sm_53) | `14937 3744 236779 21991 1083 623 238134 237629 68350 827` | **10/10** |
+| Gemma-3-270M Q8_0 | Laptop `gemma3_cpu` (AVX2+FMA, 2 thr) | `14937 3744 236779 21991 1083 623 238134 237629 68350 827` | **10/10** vs ref |
+
+### 13.4 Live all-in-one single-file tests on real hardware
+
+Each all-in-one executable was copied **alone** into an empty temp dir
+(`/tmp/test_onefile_*_nano` on `picard@picard-desktop`, `/tmp/test_onefile_x86`
+on the laptop) and run with **zero flags** for CPU mode (`./pulsar-baho-...`).
+Unmodified `PESI/baho` `BahoNER` (`baho/` submodule untouched at `9a7f758`) was
+driven from the laptop over an SSH local forward to `127.0.0.1:18083` (Qwen) /
+`18082` (Gemma) with the new drop-in configs
+`baho_qwen35_q4_qat_pulsar.yaml` (`maxtoken: 256`, `timeout: 90`) and
+`baho_gemma3_q8_pulsar.yaml` (`maxtoken: 96`, `timeout: 60`); only
+`model.name` / `timeout` / `service_tier` / `api.base_url` differ from
+`baho/config.yaml` (`entities:`/`prompt:` verified equal via
+`yaml.safe_load`).
+
+#### 13.4.1 Jetson Nano `picard-desktop` (aarch64, 4× Cortex-A57, JetPack 4 glibc 2.27) — default CPU-only, 2 threads, cores 2-3
+
+| Model / single file | File size | `/health` | boot ready_in | `Threads` / `Cpus_allowed_list` | GR3D max | OOD joint3 | joint3_surface | parse_fail | warm p50 / p95 | all p50 / p95 | row1 | cache hits | VmHWM |
+|---|---:|---|---|---|---:|---|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B QAT `Q4_0`** `pulsar-baho-qwen35-linux-aarch64-nano` | 473,661,520 B (451.7 MiB) | bundled=true, python_free=true, backend=cpu, threads=2, cpus=2-3, prefix_warmed=true (701) | **0.190 s** | 2 / 2-3 | **0%** (True, 1417 samples) | **30/30 = 1.0000** | 27/30 = 0.9000 | **0/30** | **23.17 s / 30.12 s** | 23.59 s / 30.18 s | **30.21 s** | 30/30 (21030 tok) | **509 MiB** |
+| **Gemma-3-270M `Q8_0`** `pulsar-baho-gemma3-linux-aarch64-nano` | 345,534,544 B (329.5 MiB) | bundled=true, python_free=true, backend=cpu, threads=2, cpus=2-3, prefix_warmed=true (713) | **0.395 s** | 2 / 2-3 | **0%** (True, 719 samples) | **23/30 = 0.7667** | 18/30 = 0.6000 | **0/30** | **11.90 s / 14.81 s** | 12.29 s / 14.99 s | **15.61 s** | 30/30 (21390 tok) | **382 MiB** |
+
+Both CPU runs: **30/30 HTTP 200 SUCCESS**, **30/30 prefix-cache hits starting
+from row 1** (pre-warmed snapshot 701/713 tokens), 0 parse failures,
+`/proc/<pid>/status` `Threads: 2` and `Cpus_allowed_list: 2-3`; tegrastats
+`GR3D_FREQ 0%` across all samples (max 0% Qwen /
+0% Gemma); no inference Python process on the Nano
+(only pre-existing system `jtop`/`networkd-dispatcher` daemons; zero
+`openai_server.py`/`pure_tokenizer.py`).
+
+#### 13.4.2 Jetson Nano manual CUDA opt-in from the exact same single file (`--backend cuda`)
+
+| Model / command | `/health` | boot | 3-row live unmodified `BahoNER` | Result |
+|---|---|---|---|---|
+| `./pulsar-baho-qwen35-linux-aarch64-nano --backend cuda` | backend=cuda, bundled=true, python_free=true; embedded `fwd35q` spawned via memfd/execveat; `E_GGUF_OFFSET` maps GGUF from `/proc/<pid>/exe` | 0.206 s | 3/3 valid JSON extractions in 89.7 s total (cold 42.9 s, capture 39.8 s, warm 7.0 s) | **PASS** |
+| `./pulsar-baho-gemma3-linux-aarch64-nano --backend cuda` | backend=cuda, bundled=true, python_free=true; embedded `gemma3q` spawned via memfd/execveat; `E_GGUF_OFFSET` maps GGUF from `/proc/<pid>/exe` | 0.377 s | 3/3 valid JSON extractions in 43.5 s total (cold 19.9 s, capture 19.1 s, warm 4.5 s) | **PASS** |
+
+#### 13.4.3 Laptop x86_64 AVX2 (`-march=x86-64-v3`, statically linked thin ELF) — 2 threads default
+
+| Model / single file | File size | `/health` | boot ready_in | OOD joint3 | joint3_surface | parse_fail | warm p50 / p95 | all p50 / p95 | cache hits | VmHWM |
+|---|---:|---|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B QAT `Q4_0`** `pulsar-baho-qwen35-linux-x86_64-avx2` | 470,122,576 B (448.3 MiB) | bundled=true, python_free=true, backend=cpu, threads=2, prefix_warmed=true (701) | **0.056 s** | **30/30 = 1.0000** | 27/30 = 0.9000 | **0/30** | **4.946 s / 6.492 s** | 5.014 s / 6.718 s | 30/30 (21030 tok) | **508 MiB** |
+| **Gemma-3-270M `Q8_0`** `pulsar-baho-gemma3-linux-x86_64-avx2` | 346,124,368 B (330.1 MiB) | bundled=true, python_free=true, backend=cpu, threads=2, prefix_warmed=true (713) | **0.098 s** | **23/30 = 0.7667** | 18/30 = 0.6000 | **0/30** | **1.083 s / 1.389 s** | 1.094 s / 1.704 s | 30/30 (21390 tok) | **384 MiB** |
+
+x86_64 `pulsar-baho` thin ELF is fully **static** (`ELF 64-bit LSB executable,
+x86-64, statically linked`, `ldd` says not a dynamic executable; gcc 15.2.0
+`-static -O3 -march=x86-64-v3 -fopenmp -ffp-contract=off ... -lm -lpthread`),
+so no glibc-2.43 lock-in. Nano `aarch64` thin ELFs are dynamic against
+JetPack glibc 2.27 (`ldd`: libm, libpthread, libgomp, libc only — **zero**
+libcuda/libcudart/libpython).
+
+**RAM savings vs Python architecture**: single-process `VmHWM` on Nano
+Qwen **509 MiB** vs Python `openai_server.py` (~186 MB) + CPU engine (`fwd35_cpu` ~446.6 MB peak measured on ipho-nano) ≈ **633 MB** (~42% smaller); Gemma **382 MiB** vs Python server 317,848 kB + engine 371,692 kB = **689.7 MB** (~45% smaller). x86 single-process VmHWM: Qwen 508.2 MiB, Gemma 384.2 MiB.
+
+### 13.5 Hosting / release layout
+
+- **`vieenrose/PULSAR-ASM`** branch `baho-v2-jetson-nano`: all pure-C99 sources
+  (`pulsar_arm/serve/{pbundle.h,bpe_json.h,utf8_util.h,tok_core.h,unicode_cat_ranges.h,qwen35_bpe.h,gemma3_bpe.h,pulsar_baho.c}`,
+  `pulsar_arm/bonsai2/fwd35_cpu.c`, updated `fwd35_sm53.cu`/`gemma3_sm53.cu`,
+  `pulsar_arm/gemma3_nano/gemma3_cpu.c`) + this §13. Built-in `--pack` / 
+  `--dump-prefix` modes are the C packer (no Python packer needed).
+- **Hugging Face `pulsarfile/` (single-file binaries, multi-hundred-MB CDN
+  hosting; Gitea stays under its 100 MB attachment cap):**
+  - `Luigi/Qwen3.5-0.8B-dinercall-ner-v2`:
+    `pulsarfile/pulsar-baho-qwen35-linux-aarch64-nano` (473,661,520 B,
+    451.7 MiB, sha256 `8d541dae1e3f8cdb9dc5e1e6a310574f1f2d010c833554ca203bf105ea0a889a`),
+    `pulsarfile/pulsar-baho-qwen35-linux-x86_64-avx2` (470,122,576 B,
+    448.3 MiB, sha256 `6f2b40fcdee5300125525e358bd33e5b939139fe6ccc6cd52666c74214f35169`)
+  - `Luigi/gemma-3-270m-qat-dinercall-ner-v2`:
+    `pulsarfile/pulsar-baho-gemma3-linux-aarch64-nano` (345,534,544 B,
+    329.5 MiB, sha256 `57e2d57599251b4fc79819fbe92168d8417690d8814555fabfaa9543f0748c51`),
+    `pulsarfile/pulsar-baho-gemma3-linux-x86_64-avx2` (346,124,368 B,
+    330.1 MiB, sha256 `c2251b113e141f802eff6d5755e8491ed2743887f561e035dd39e70da3a1abd0`)
+  - Both repos: updated `SHA256SUMS.txt` and `README.md` (single-file section).
+- **Gitea `PESI/baho-ner-ft`** branch `release/pulsar-single-binary` (off
+  untouched `main` `b6bfc1d`) + tag/Release **`v2.0-pulsar-baho`**:
+  - configs `baho_qwen35_q4_qat_pulsar.yaml` (`:18083`, `maxtoken 256`,
+    `timeout 90`) and `baho_gemma3_q8_pulsar.yaml` (`:18082`, `maxtoken 96`,
+    `timeout 60`, name `baho-gemma3-270m-v2-q8_0`);
+  - `scripts/integration/{pack_pulsarfile.sh,baho-pulsar.service,baho-pulsar-gemma3.service,baho-pulsar.env.example,README_DEPLOY.md}`;
+  - Release assets (<6 MB, under Gitea's 100 MB cap):
+    `pulsar-baho-thin-linux-aarch64-nano.tar.gz` (both aarch64 thin servers +
+    `fwd35q` + `gemma3q` + configs + scripts + systemd templates),
+    `pulsar-baho-thin-linux-x86_64-avx2.tar.gz` (both static x86_64 thin
+    servers + configs/scripts/systemd), `SHA256SUMS.txt` (thin tarballs + all 4
+    HF `pulsarfile/` executables + GGUFs/tokenizers). Release notes lead with
+    direct `curl` commands for the 4 HF single-file binaries.

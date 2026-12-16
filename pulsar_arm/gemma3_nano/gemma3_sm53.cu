@@ -74,8 +74,17 @@ static void skipv(const uint8_t **p, uint32_t t) {
 static void gguf_open(const char *path) {
     int fd = open(path, O_RDONLY); struct stat st;
     if (fd < 0 || fstat(fd, &st)) { perror(path); exit(1); }
-    GN = st.st_size; G = (const uint8_t *)mmap(NULL, GN, PROT_READ, MAP_PRIVATE, fd, 0);
+    const uint64_t off = getenv("E_GGUF_OFFSET") ? strtoull(getenv("E_GGUF_OFFSET"), NULL, 10) : 0;
+    uint64_t len = getenv("E_GGUF_LEN") ? strtoull(getenv("E_GGUF_LEN"), NULL, 10) : 0;
+    const uint64_t fsz = (uint64_t)st.st_size;
+    if (len == 0) {
+        if (off >= fsz) { fprintf(stderr, "gguf offset out of range\n"); exit(1); }
+        len = fsz - off;
+    } else if (off + len > fsz) { fprintf(stderr, "gguf range out of bounds\n"); exit(1); }
+    GN = (size_t)len;
+    G = (const uint8_t *)mmap(NULL, GN, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
     if (G == MAP_FAILED) { perror("mmap"); exit(1); }
+    close(fd);
     const uint8_t *p = G;
     if (memcmp(p, "GGUF", 4)) { fprintf(stderr, "not gguf\n"); exit(1); }
     p += 8; nti = rd64(&p); nkv = rd64(&p);

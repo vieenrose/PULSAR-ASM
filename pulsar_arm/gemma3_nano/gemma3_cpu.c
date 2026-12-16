@@ -109,11 +109,18 @@ static void skipv(const uint8_t **p, uint32_t t) {
     if (t == 9) { uint32_t at = rd32(p); uint64_t n = rd64(p); for (uint64_t i = 0; i < n; i++) skipv(p, at); return; }
     *p += gsz[t];
 }
-static void gguf_open(const char *path) {
+static void gguf_open(const char *path, uint64_t off, uint64_t len) {
     int fd = open(path, O_RDONLY); struct stat st;
     if (fd < 0 || fstat(fd, &st)) { perror(path); exit(1); }
-    GN = st.st_size; G = mmap(NULL, GN, PROT_READ, MAP_PRIVATE, fd, 0);
+    const uint64_t fsz = (uint64_t)st.st_size;
+    if (len == 0) {
+        if (off >= fsz) { fprintf(stderr, "gguf offset out of range\n"); exit(1); }
+        len = fsz - off;
+    } else if (off + len > fsz) { fprintf(stderr, "gguf range out of bounds\n"); exit(1); }
+    GN = (size_t)len;
+    G = (const uint8_t *)mmap(NULL, GN, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
     if (G == MAP_FAILED) { perror("mmap"); exit(1); }
+    close(fd);
     const uint8_t *p = G;
     if (memcmp(p, "GGUF", 4)) { fprintf(stderr, "not gguf\n"); exit(1); }
     p += 8; nti = rd64(&p); nkv = rd64(&p);
@@ -199,6 +206,7 @@ static void build_rope_table(float base, float **cbuf, float **sbuf) {
     float *inv = malloc(sizeof(float) * half);
     for (int i = 0; i < half; i++) inv[i] = powf(base, -2.0f * (float)i / (float)HD);
     float *cs = malloc(sizeof(float) * CTX * half), *sn = malloc(sizeof(float) * CTX * half);
+    #pragma omp parallel for schedule(static)
     for (int p = 0; p < CTX; p++)
         for (int i = 0; i < half; i++) {
             const float th = (float)p * inv[i];
@@ -766,13 +774,15 @@ static int argmax_logits(void) {
    cache so stale positions can never be attended. */
 static int *cache_ids[2] = {NULL, NULL}; static int cache_len[2] = {0, 0};
 static float *snapbuf[2] = {NULL, NULL}; static size_t snapbytes[2] = {0, 0};
+static int snap_ro[2] = {0, 0};
 static int *prev_ids = NULL; static int prev_n = 0;
 
 static void snap_capture(int slot, int len) {
     const size_t per = (size_t)len * HD;
     const size_t need = (size_t)NL * 2 * per * sizeof(float);
-    if (snapbytes[slot] < need) {
-        free(snapbuf[slot]); snapbuf[slot] = (float *)malloc(need); snapbytes[slot] = need;
+    if (snap_ro[slot] || snapbytes[slot] < need) {
+        if (!snap_ro[slot]) free(snapbuf[slot]);
+        snapbuf[slot] = (float *)malloc(need); snapbytes[slot] = need; snap_ro[slot] = 0;
     }
     float *p = snapbuf[slot];
     for (int l = 0; l < NL; l++) {
@@ -814,6 +824,50 @@ static int prefill_seg(const int *ids, int from, int to, int final_want, int pos
     return pos;
 }
 
+static int g3_generate_core(const int *ids, int np, int max_new, const int *stops, int nstop,
+                            int *out_ids, double *prefill_ms, double *decode_ms,
+                            int *use_cache_o, int *ntok_computed_o) {
+    if (np <= 0 || np > CTX) return -1;
+    if (max_new < 1) max_new = 1;
+    if (max_new > 1024) max_new = 1024;
+    int lcp = 0;
+    while (lcp < np && lcp < prev_n && ids[lcp] == prev_ids[lcp]) lcp++;
+    int slot = -1;
+    for (int s = 0; s < 2; s++)
+        if (slot < 0 && cache_len[s] > 0 && cache_len[s] < np &&
+            memcmp(ids, cache_ids[s], sizeof(int) * cache_len[s]) == 0) slot = s;
+    int use_cache = slot >= 0;
+    int start = use_cache ? cache_len[slot] : 0;
+    int target = 0;
+    if (lcp > start && lcp < np) target = lcp;
+    else if (lcp == np && np > 1 && lcp > start) target = np - 1;
+    if (target > np - 1) target = np - 1;
+    const double t0 = now();
+    int pos = start;
+    if (use_cache) { snap_restore(slot, cache_len[slot]); pos = cache_len[slot]; }
+    else { state_reset(); pos = 0; }
+    if (target > pos) { pos = prefill_seg(ids, pos, target, 0, pos); cache_capture(ids, target); }
+    pos = prefill_seg(ids, pos, np, 1, pos);
+    int cur = argmax_logits();
+    const double t1 = now();
+    int gout = 0; double t2 = t1;
+    for (int s = 0; s < max_new; s++) {
+        out_ids[gout++] = cur;
+        int stop = 0; for (int i = 0; i < nstop && i < 8; i++) if (cur == stops[i]) stop = 1;
+        if (stop || s + 1 >= max_new) break;
+        forward(cur, pos, 1); pos++;
+        cur = argmax_logits();
+        t2 = now();
+    }
+    if (prefill_ms) *prefill_ms = (t1 - t0) * 1000.0;
+    if (decode_ms) *decode_ms = (t2 - t1) * 1000.0;
+    if (use_cache_o) *use_cache_o = use_cache ? 1 : 0;
+    if (ntok_computed_o) *ntok_computed_o = np - start;
+    free(prev_ids); prev_ids = (int *)malloc(sizeof(int) * np);
+    memcpy(prev_ids, ids, sizeof(int) * np); prev_n = np;
+    return gout;
+}
+
 static void serve_loop(void) {
     char *line = NULL; size_t cap = 0; ssize_t n;
     int *ids = (int *)malloc(sizeof(int) * (CTX + 8));
@@ -828,65 +882,169 @@ static void serve_loop(void) {
         int np = (int)strtol(p, &p, 10);
         if (np <= 0 || np > CTX) { fprintf(stdout, "ERR prompt_len\n"); fflush(stdout); continue; }
         for (int i = 0; i < np; i++) ids[i] = (int)strtol(p, &p, 10);
-        if (max_new < 1) max_new = 1;
-        if (max_new > 1024) max_new = 1024;
-        /* longest common prefix with previous prompt */
-        int lcp = 0;
-        while (lcp < np && lcp < prev_n && ids[lcp] == prev_ids[lcp]) lcp++;
-        int slot = -1;
-        for (int s = 0; s < 2; s++)
-            if (slot < 0 && cache_len[s] > 0 && cache_len[s] < np &&
-                memcmp(ids, cache_ids[s], sizeof(int) * cache_len[s]) == 0) slot = s;
-        int use_cache = slot >= 0;
-        int start = use_cache ? cache_len[slot] : 0;
-        int target = 0;
-        if (lcp > start && lcp < np) target = lcp;
-        else if (lcp == np && np > 1 && lcp > start) target = np - 1;
-        if (target > np - 1) target = np - 1;
-        const double t0 = now();
-        int pos = start;
-        if (use_cache) { snap_restore(slot, cache_len[slot]); pos = cache_len[slot]; }
-        else { state_reset(); pos = 0; }
-        if (target > pos) { pos = prefill_seg(ids, pos, target, 0, pos); cache_capture(ids, target); }
-        pos = prefill_seg(ids, pos, np, 1, pos);
-        int cur = argmax_logits();
-        const double t1 = now();
-        int out_ids[1024]; int gout = 0; double t2 = t1;
-        for (int s = 0; s < max_new; s++) {
-            out_ids[gout++] = cur;
-            int stop = 0; for (int i = 0; i < nstop && i < 8; i++) if (cur == stops[i]) stop = 1;
-            if (stop || s + 1 >= max_new) break;
-            forward(cur, pos, 1); pos++;
-            cur = argmax_logits();
-            t2 = now();
-        }
-        fprintf(stdout, "OK %d %.3f %.3f %d %d", gout, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0,
-                use_cache ? 1 : 0, np - start);
+        int out_ids[1024];
+        double prefill_ms = 0, decode_ms = 0; int use_cache = 0, ntc = np;
+        int gout = g3_generate_core(ids, np, max_new, stops, nstop, out_ids,
+                                    &prefill_ms, &decode_ms, &use_cache, &ntc);
+        if (gout < 0) { fprintf(stdout, "ERR gen\n"); fflush(stdout); continue; }
+        fprintf(stdout, "OK %d %.3f %.3f %d %d", gout, prefill_ms, decode_ms, use_cache, ntc);
         for (int i = 0; i < gout; i++) fprintf(stdout, " %d", out_ids[i]);
         fprintf(stdout, "\n"); fflush(stdout);
-        free(prev_ids); prev_ids = (int *)malloc(sizeof(int) * np);
-        memcpy(prev_ids, ids, sizeof(int) * np); prev_n = np;
     }
     free(line); free(ids);
-    for (int s = 0; s < 2; s++) { free(cache_ids[s]); free(snapbuf[s]); }
+    for (int s = 0; s < 2; s++) { free(cache_ids[s]); if (!snap_ro[s]) free(snapbuf[s]); }
     free(prev_ids);
 }
 
-int main(int argc, char **argv) {
-    const double tstart = now();
-    const int serve = getenv("E_SERVE") ? atoi(getenv("E_SERVE")) : 0;
-    if (argc < (serve ? 2 : 4)) {
-        fprintf(stderr, "usage: %s model.gguf N id id ...   (or E_SERVE=1 %s model.gguf)\n", argv[0], argv[0]);
-        return 1;
+/* ---- portable prefix snapshot (G3S0001) ---- */
+static size_t g3_snap_need_bytes(int N) {
+    return (size_t)NL * 2 * (size_t)N * HD * sizeof(float);
+}
+typedef struct {
+    char magic[8];       /* "G3S0001" */
+    char backend[8];     /* "CPU0\0..." */
+    uint64_t model_size;
+    uint32_t n_layers;
+    uint32_t ctx;
+    uint32_t n_tokens;
+    uint32_t reserved;
+    uint64_t payload_bytes;
+    uint64_t fnv64;
+} G3SnapHdr;
+typedef char g3_snap_size_check[(sizeof(G3SnapHdr) == 56) ? 1 : -1];
+static uint64_t g3_fnv_update(uint64_t h, const void *p, size_t n) {
+    /* FNV-1a 64 word-wise over 8-byte words (+ tail bytes) for fast boot validation */
+    const uint8_t *b = (const uint8_t *)p;
+    while (n >= 8) { uint64_t w; memcpy(&w, b, 8); h ^= w; h *= 1099511628211ULL; b += 8; n -= 8; }
+    while (n--) { h ^= *b++; h *= 1099511628211ULL; }
+    return h;
+}
+int gemma3_cpu_load_prefix_mem(const uint8_t *buf, size_t len, int *out_tokens) {
+    if (!buf || len < sizeof(G3SnapHdr)) return -1;
+    G3SnapHdr h;
+    memcpy(&h, buf, sizeof h);
+    if (memcmp(h.magic, "G3S0001", 8) != 0) return -1;
+    if (memcmp(h.backend, "CPU0", 4) != 0) return -1;
+    if (h.model_size != (uint64_t)GN) return -1;
+    if (h.n_layers != (uint32_t)NL) return -1;
+    if (h.n_tokens == 0 || h.n_tokens > (uint32_t)CTX) return -1;
+    const size_t need = g3_snap_need_bytes((int)h.n_tokens);
+    if (h.payload_bytes != (uint64_t)need) return -1;
+    if (len != sizeof(G3SnapHdr) + (size_t)h.n_tokens * 4 + need) return -1;
+    const uint8_t *ids_p = buf + sizeof(G3SnapHdr);
+    const uint8_t *pay_p = ids_p + (size_t)h.n_tokens * 4;
+    uint64_t hv = 14695981039346656037ULL;
+    hv = g3_fnv_update(hv, buf, 48);
+    hv = g3_fnv_update(hv, ids_p, (size_t)h.n_tokens * 4);
+    hv = g3_fnv_update(hv, pay_p, need);
+    if (hv != h.fnv64) return -1;
+    const uint32_t n = h.n_tokens;
+    /* zero-copy: both cache slots borrow the (mmap)ed snapshot payload;
+       copy-on-write happens in snap_capture() if a slot is ever overwritten. */
+    for (int s = 0; s < 2; s++) {
+        if (!snap_ro[s]) { free(snapbuf[s]); snapbuf[s] = NULL; snapbytes[s] = 0; }
+        snapbuf[s] = (float *)(uintptr_t)pay_p; snapbytes[s] = need; snap_ro[s] = 1;
+        free(cache_ids[s]);
+        cache_ids[s] = (int *)malloc(sizeof(int) * n);
+        memcpy(cache_ids[s], ids_p, (size_t)n * 4);
+        cache_len[s] = (int)n;
     }
-    if (getenv("E_CTX")) CTX = atoi(getenv("E_CTX"));
-    if (getenv("E_THREADS")) {
-        const int t = atoi(getenv("E_THREADS"));
+    if (out_tokens) *out_tokens = (int)n;
+    return 0;
+}
+int gemma3_cpu_load_prefix_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror(path); return -1; }
+    struct stat st; if (fstat(fd, &st)) { close(fd); return -1; }
+    uint8_t *b = (uint8_t *)malloc((size_t)st.st_size);
+    ssize_t off = 0, r;
+    while (off < st.st_size && (r = read(fd, b + off, (size_t)(st.st_size - off))) > 0) off += r;
+    close(fd);
+    int ok = (off == st.st_size) ? gemma3_cpu_load_prefix_mem(b, (size_t)st.st_size, NULL) : -1;
+    if (ok != 0) free(b); /* on success the engine borrows b for its lifetime */
+    return ok;
+}
+int gemma3_cpu_save_prefix(const char *path) {
+    if (cache_len[0] <= 0 || !snapbuf[0] || !cache_ids[0]) return -1;
+    const uint32_t n = (uint32_t)cache_len[0];
+    const size_t need = g3_snap_need_bytes((int)n);
+    G3SnapHdr h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, "G3S0001", 8);
+    memcpy(h.backend, "CPU0", 4);
+    h.model_size = (uint64_t)GN;
+    h.n_layers = (uint32_t)NL;
+    h.ctx = (uint32_t)CTX;
+    h.n_tokens = n;
+    h.payload_bytes = (uint64_t)need;
+    uint64_t hv = 14695981039346656037ULL;
+    hv = g3_fnv_update(hv, &h, 48);
+    hv = g3_fnv_update(hv, cache_ids[0], (size_t)n * 4);
+    hv = g3_fnv_update(hv, snapbuf[0], need);
+    h.fnv64 = hv;
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { perror(tmp); return -1; }
+    int ok = 1;
+    if (fwrite(&h, 1, sizeof h, f) != sizeof h) ok = 0;
+    if (ok && fwrite(cache_ids[0], 4, n, f) != n) ok = 0;
+    if (ok && fwrite(snapbuf[0], 1, need, f) != need) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) { unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) { perror("rename"); unlink(tmp); return -1; }
+    return 0;
+}
+int gemma3_cpu_warmup_prefix(const int *ids, int n, double *prefill_ms) {
+    if (n <= 0 || n > CTX) return -1;
+    state_reset();
+    const double t0 = now();
+    for (int i = 0; i < n; i++) forward(ids[i], i, 0);
+    const double t1 = now();
+    cache_len[0] = 0; cache_len[1] = 0;
+    cache_capture(ids, n);
+    if (cache_len[1] == 0 || n < cache_len[1]) {
+        snap_capture(1, n);
+        free(cache_ids[1]); cache_ids[1] = (int *)malloc(sizeof(int) * n);
+        memcpy(cache_ids[1], ids, sizeof(int) * n); cache_len[1] = n;
+    }
+    if (prefill_ms) *prefill_ms = (t1 - t0) * 1000.0;
+    return 0;
+}
+int gemma3_cpu_prefix_len(void) { return cache_len[0]; }
+int gemma3_cpu_generate(const int *ids, int np, int max_new, const int *stops, int nstop,
+                        int *out_ids, double *prefill_ms, double *decode_ms,
+                        int *use_cache, int *ntok_computed) {
+    return g3_generate_core(ids, np, max_new, stops, nstop, out_ids, prefill_ms, decode_ms,
+                            use_cache, ntok_computed);
+}
+
+static int g3_resolve_threads(int explicit_threads) {
 #ifdef _OPENMP
-        if (t > 0) omp_set_num_threads(t);
+    int t = explicit_threads;
+    if (t <= 0) { const char *e = getenv("E_THREADS"); if (e && atoi(e) > 0) t = atoi(e); }
+    if (t <= 0) { const char *e = getenv("OMP_NUM_THREADS"); if (e && atoi(e) > 0) t = atoi(e); }
+    if (t <= 0) t = 2;
+    omp_set_num_threads(t);
+    return omp_get_max_threads();
+#else
+    (void)explicit_threads;
+    return 1;
 #endif
-    }
-    gguf_open(argv[1]);
+}
+
+static int gemma3_cpu_alloc_and_load(const char *path, uint64_t off, uint64_t len,
+                                     int ctx, int threads) {
+    const double tstart = now();
+    if (ctx > 0) CTX = ctx;
+    const int th = g3_resolve_threads(threads);
+#ifdef _OPENMP
+    /* create the OpenMP worker pool eagerly so /proc/<pid>/status reports the
+       configured thread count immediately after boot (2 by default). */
+    #pragma omp parallel
+    { (void)omp_get_thread_num(); }
+#endif
+    gguf_open(path, off, len);
     load();
     int big = FF * 2; if (NH * HD > big) big = NH * HD; if (E > big) big = E;
     xn = malloc(sizeof(float) * big); h = malloc(sizeof(float) * E);
@@ -895,10 +1053,6 @@ int main(int argc, char **argv) {
     att = malloc(sizeof(float) * NH * HD); ffa = malloc(sizeof(float) * FF); ffb = malloc(sizeof(float) * FF);
     tmphead = malloc(sizeof(float) * E); logits = malloc(sizeof(float) * 262144);
     qa.q = malloc(big); qa.d = malloc(sizeof(float) * big / 32);
-    int th = 1;
-#ifdef _OPENMP
-    th = omp_get_max_threads();
-#endif
     const char *wname = (tok_embd.wt == 3) ? "Q8_0" : "Q4_0";
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
     const char *isa = "aarch64-neon+dotprod";
@@ -914,6 +1068,41 @@ int main(int argc, char **argv) {
     fprintf(stderr, "gemma3_cpu: state %.1f MB (f32 K/V at ctx %d)\n",
             (2.0 * NL * CTX * HD * sizeof(float)) / 1048576.0, CTX);
     fprintf(stderr, "gemma3_cpu: load %.3f s\n", now() - tstart);
+    return 0;
+}
+
+int gemma3_cpu_init(const char *path, uint64_t gguf_off, uint64_t gguf_len, int ctx, int threads,
+                    const void *prefix_mem, size_t prefix_mem_len, const char *prefix_file,
+                    int *out_prefix_tokens) {
+    gemma3_cpu_alloc_and_load(path, gguf_off, gguf_len, ctx, threads);
+    if (out_prefix_tokens) *out_prefix_tokens = 0;
+    if (prefix_mem && prefix_mem_len) {
+        if (gemma3_cpu_load_prefix_mem((const uint8_t *)prefix_mem, prefix_mem_len, out_prefix_tokens) != 0) {
+            fprintf(stderr, "gemma3_cpu: embedded prefix snapshot rejected\n");
+            return -1;
+        }
+        fprintf(stderr, "gemma3_cpu: prefix snapshot loaded from bundle (%d tokens)\n", out_prefix_tokens ? *out_prefix_tokens : 0);
+    } else if (prefix_file) {
+        if (gemma3_cpu_load_prefix_file(prefix_file) != 0) {
+            fprintf(stderr, "gemma3_cpu: prefix file rejected: %s\n", prefix_file);
+            return -1;
+        }
+        if (out_prefix_tokens) *out_prefix_tokens = cache_len[0];
+        fprintf(stderr, "gemma3_cpu: prefix snapshot loaded from %s (%d tokens)\n", prefix_file, cache_len[0]);
+    }
+    return 0;
+}
+
+#ifndef GEMMA3_CPU_LIB
+int main(int argc, char **argv) {
+    const int serve = getenv("E_SERVE") ? atoi(getenv("E_SERVE")) : 0;
+    if (argc < (serve ? 2 : 4)) {
+        fprintf(stderr, "usage: %s model.gguf N id id ...   (or E_SERVE=1 %s model.gguf)\n", argv[0], argv[0]);
+        return 1;
+    }
+    int ctx = 0;
+    if (getenv("E_CTX")) ctx = atoi(getenv("E_CTX"));
+    gemma3_cpu_alloc_and_load(argv[1], 0, 0, ctx, 0);
     if (serve) { serve_loop(); return 0; }
     const int N = atoi(argv[2]); const int np = argc - 3;
     if (np + N > CTX) { fprintf(stderr, "prompt + generation exceeds ctx %d\n", CTX); return 1; }
@@ -944,3 +1133,4 @@ int main(int argc, char **argv) {
     free(ids);
     return 0;
 }
+#endif
