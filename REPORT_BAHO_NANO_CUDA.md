@@ -1,7 +1,7 @@
 # Baho v2 on Jetson Nano (sm_53 CUDA) — pure tokenizer, resident OpenAI server, hardware benchmarks
 
 Date: 2026-12-15/16 (+08). Branch: `baho-v2-jetson-nano` in `vieenrose/PULSAR-ASM`.
-Code commit: _(filled at push time, see §11)_.
+Code commits: `1ca1489` (CUDA `sm_53` engines + serve) and CPU-only engine commit in §11/§12.
 
 Locked owner decision (2026-12-15 21:26 +08): primary Nano deployment targets are
 **Gemma-3-270M v2 Full Q8_0** (`gemma3_v2_q8_0.gguf`, 272 MB) and
@@ -306,6 +306,8 @@ After each run: same live PIDs, ports 8090/6768 still listening, available RAM
 - `pulsar_arm/serve/bench_cli.py` — new CLI benchmark wrapper (§5)
 - `pulsar_arm/gemma3_nano/gemma3_sm53.cu` — Gemma engine incl. serve mode,
   KV reset + two-slot prefix cache (§3)
+- `pulsar_arm/gemma3_nano/gemma3_cpu.c` — new CPU-only engine (ARM64 NEON /
+  x86_64 AVX2 / scalar, serve mode + two-slot prefix cache) (§12)
 - `pulsar_arm/gemma3_nano/gemma3_ref.c`,
   `pulsar_arm/gemma3_nano/convert_gemma3_gguf.py` — prior-session Gemma
   ref/converter (already on Nano)
@@ -352,4 +354,100 @@ nvcc -O3 -gencode arch=compute_53,code=sm_53 --fmad=false \
 ## 11. Push
 
 Pushed to `vieenrose/PULSAR-ASM` branch `baho-v2-jetson-nano`:
-code commit `1ca14895030923c247707e09e880f1ac382b6ec1` (+ this report update on top).
+CUDA code commit `1ca14895030923c247707e09e880f1ac382b6ec1`, CPU-only engine
+commit `a15ee40731b7a4fee1aee584de0e3ba7689cf8db` (`gemma3_cpu.c`), and this
+`REPORT_BAHO_NANO_CUDA.md` §12 update commit on top.
+
+## 12. CPU-Only Engine (`gemma3_cpu.c` — ARM64 NEON + x86_64 AVX2)
+
+Unified 100% `PULSAR-ASM` stack: the **same single GGUF**
+`gemma3_v2_q8_0.gguf` (285,033,312 B, sha256
+`5e2a83b552b0d7da61e08693545b8525f2d8d18cf62f052bcbaa8227388fe1f4`, HF winner)
+and the **same** `openai_server.py` + `pure_tokenizer.py` run on CUDA
+(`gemma3q`) and CPU-only (`gemma3_cpu`). Zero new dependencies (C99 + OpenMP,
+no GPU, no `llama.cpp`).
+
+Implementation (`pulsar_arm/gemma3_nano/gemma3_cpu.c`):
+- Exact `PULSAR-ASM` GGUF loader (per-tensor `Q8_0` / `Q4_0` / `q4_q8head`,
+  tied `embed_tokens`/`lm_head`, 18 layers, `E=640`, `FF=2048`, `H=4/1`,
+  `HD=256`, sliding 512 / global 5:1, dual RoPE, Gemma-3 `(1+w)` RMSNorm,
+  GeGLU `gelu_tanh`).
+- `lm_head` (`262144×640`) is computed **only** on the final prefill token and
+  decode tokens; intermediate prefill tokens skip it.
+- 4-row register-blocked `Q8_0×Q8_0` / `Q4_0×Q8_0` GEMV + OpenMP over row
+  groups: ARMv8.0 NEON (`vld1q_s8` + `vmlal_s8` int16 accumulators, pairwise
+  widen `vpadalq_s16`, `fmaf(d_w*d_x, s)`; no `sdot` required on Cortex-A57),
+  optional `__ARM_FEATURE_DOTPROD` (`vdotq_s32`), x86_64 AVX2
+  (`_mm256_sign_epi8` + `_mm256_maddubs_epi16` + `_mm256_madd_epi16`), and a
+  portable scalar fallback. `E_CTX` default 1024, `E_THREADS` / OpenMP.
+- Identical `E_SERVE=1` line protocol and two-slot KV prefix cache as
+  `gemma3_sm53.cu` (slot 0 latest, slot 1 shortest; long→short lookup;
+  full KV zeroing on no-cache requests). No server changes required.
+
+Build commands (verified):
+```sh
+# x86_64 AVX2 (laptop: Intel Core Ultra 7 155H, gcc 15.2.0)
+gcc -O3 -march=native -fopenmp -ffp-contract=off -I pulsar_arm/bonsai2 \
+    -o /tmp/gemma3_cpu_x86 pulsar_arm/gemma3_nano/gemma3_cpu.c -lm
+# Jetson Nano ARM64 Cortex-A57 NEON (picard-desktop, gcc 8.4.0)
+gcc -O3 -mcpu=cortex-a57 -fopenmp -ffp-contract=off -I pulsar_arm/bonsai2 \
+    -o ~/pulsar-baho/gemma3_cpu ~/pulsar-baho/pulsar_arm/gemma3_nano/gemma3_cpu.c -lm
+```
+
+### 12.1 Greedy parity (10/10 exact, cold + warm-prefix)
+
+Prompt `prompts_gemma_ood01.ids` (775 tokens), `gemma3_v2_q8_0.gguf` (HF winner),
+N=10. Expected token IDs: `14937 3744 236779 21991 1083 623 238134 237629 68350 827`.
+
+| Host / ISA | `gemma3_cpu` cold CLI | vs `gemma3_ref` | vs `gemma3q` CUDA | warm-prefix serve (3× same `R`, req2 `use_cache=1 ntok=1`) |
+|---|---|---|---|---|
+| Jetson Nano ARM64 Cortex-A57 NEON (4 thr) | 10/10 exact | 10/10 exact | 10/10 exact | 10/10 exact, 2nd request `use_cache=0` capture, 3rd hit `use_cache=1`, `ntok_computed=1`, prefill 133.0 ms, decode 1086.0 ms |
+| Laptop x86_64 AVX2+FMA (4 thr) | 10/10 exact | 10/10 exact | same sequence (CUDA ref on Nano 10/10) | 10/10 exact, 3rd hit `use_cache=1`, `ntok_computed=1`, prefill 31.9 ms, decode 237.5 ms |
+
+CLI cold telemetry (N=48, HF winner):
+
+| Host / CPU | Threads | cold prefill (775 tok) | decode (47 tok) |
+|---|---:|---|---|
+| Jetson Nano Gen1, 4× ARM Cortex-A57 @ 1.47 GHz (ARMv8.0 NEON, no dotprod), gcc 8.4.0 | 4 | **37.50 s = 20.67 tok/s** | **5.68 s = 8.27 tok/s** |
+| Laptop Intel Core Ultra 7 155H (x86_64 AVX2+FMA), gcc 15.2.0 | 4 | **8.54 s = 90.70 tok/s** | **1.26 s = 37.37 tok/s** |
+
+(Laptop prefill varies with the CPU governor/background load: server cold request
+measured 13.64 s / 56.8 tok/s; the N=48 CLI run above is the reported number.)
+
+### 12.2 Live unmodified `PESI/baho` 30-row OOD — both CPU-only hardware targets
+
+Method identical to §6.1: unmodified `BahoNER.extract_entities` from
+`PESI/baho` (`baho/` submodule untouched at `9a7f758`), only a copy of
+`config.yaml` differs in model name, `timeout: 180`, `service_tier: ""` and
+`api.base_url`; all 30 `ood_surface` rows scored with canonical
+`normalization.py` int + HF surface gold.
+
+Server command (both hosts):
+```sh
+E_THREADS=4 python3 serve/openai_server.py --engine-bin ./gemma3_cpu \
+  --model models/gemma3_v2_q8_0.gguf \
+  --tokenizer serve/tokenizers/gemma3/tokenizer.json \
+  --model-name baho-gemma3-270m-v2-q8_0-cpu --port 18082
+```
+
+| Model / host | joint3 (int) | joint3_surface | surface_exact_np | np_int | date | phone | parse_fail | warm Baho p50 / p95 (rows 3–30) | cold first 2 requests | server VmHWM / engine VmHWM |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| **Gemma-3-270M `Q8_0` CPU-only — Jetson Nano ARM64 Cortex-A57 NEON** (4 thr, 0% GPU) | **23/30 = 0.7667** | **18/30 = 0.6000** | 23/30 = 0.7667 | 28/30 = 0.9333 | 28/30 = 0.9333 | 24/30 = 0.8000 | **0/30 (0.0)** | **6.802 s / 8.444 s** | 43.00 s / 42.09 s | 317,848 kB / 371,820 kB (310 / 363 MiB) |
+| **Gemma-3-270M `Q8_0` CPU-only — x86_64 AVX2+FMA** (Intel Core Ultra 7 155H, 4 thr, 0% GPU) | **22/30 = 0.7333** | **17/30 = 0.5667** | 22/30 = 0.7333 | 27/30 = 0.9000 | 27/30 = 0.9000 | 24/30 = 0.8000 | **0/30 (0.0)** | **1.936 s / 2.823 s** | 15.14 s / 13.06 s | 297,448 kB / 372,568 kB (290 / 364 MiB) |
+
+Both CPU runs used **0% GPU** (Nano `tegrastats`: 649 samples, `GR3D_FREQ`
+always `0`; RAM max 1480/3964 MB). Prefix cache: 28/30 hits on each host,
+19,964 cached prompt tokens reused (713-token fixed Baho prefix captured once);
+server-side warm example (Nano): `prompt=758 cached=713 use_cache=True
+prefill=2405.2ms decode=4597.5ms total=7060.8ms`; x86: `prompt=753
+cached=713 prefill=758.1ms decode=1356.6ms total=2126.5ms`. Cold server request
+(Nano): `prompt=775 prefill=37586.5ms decode=5082.4ms gen=43 total=42726.3ms`;
+(x86): `prompt=775 prefill=13636.2ms decode=1262.6ms gen=43 total=14911.8ms`.
+
+CPU outputs differ from the CUDA table (§6.2) on a few borderline OOD rows
+(e.g. `ood_14` date spacing, `ood_02` one phone digit, `ood_23` people span)
+because the attention `q·k` float reductions are SIMD-reordered differently
+on AVX2 vs NEON vs scalar ref; all three agree 10/10 exact on the
+`prompts_gemma_ood01.ids` parity prompt (§12.1). The CPU engine keeps the
+exact same Q8_0 weights and tokenizer/server, with zero parse failures and
+sub-second-to-few-second warm latency on both CPU-only targets.
